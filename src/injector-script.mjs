@@ -199,7 +199,9 @@ export function findSharedComposerControls(footer, getStyle = globalThis.getComp
   // Codex can put both control groups in one flex row below the input grid item.
   // Use the semantic groups, not generated CSS class names or button labels.
   for (const row of [footer, ...footer.children]) {
-    const controls = Array.from(row.children).filter(child => !child.hasAttribute('data-codex-usage-root'));
+    const controls = Array.from(row.children).filter(child => (
+      !child.hasAttribute('data-codex-usage-root') && !child.hasAttribute('data-codex-usage-slot')
+    ));
     if (controls.length !== 2) continue;
     const [left, right] = controls;
     if (!left.hasAttribute('data-composer-leading-controls') || !right.hasAttribute('data-composer-trailing-controls')) continue;
@@ -209,6 +211,28 @@ export function findSharedComposerControls(footer, getStyle = globalThis.getComp
     }
   }
   return null;
+}
+
+export function findSharedLaneControls(group) {
+  // Include Context usage (role=img) as well as the interactive controls.
+  return [...group.querySelectorAll('button, a[href], [role="button"], [role="img"], [data-composer-navigation-target]')];
+}
+
+export function measureSharedUsageLane(row, slot, leading, trailing, getStyle = globalThis.getComputedStyle) {
+  const edge = (elements, isLeading) => {
+    let result = null;
+    for (const element of elements) {
+      const rect = element.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0 || rect.top >= row.bottom || rect.bottom <= row.top) continue;
+      if (getStyle(element).visibility !== 'visible') continue;
+      const value = isLeading ? rect.right : rect.left;
+      result = result == null ? value : (isLeading ? Math.max(result, value) : Math.min(result, value));
+    }
+    return result;
+  };
+  const left = Math.max(row.left, Math.min(edge(leading, true) ?? slot.left, row.right));
+  const right = Math.max(left, Math.min(edge(trailing, false) ?? slot.right, row.right));
+  return { inset: left - slot.left, width: right - left };
 }
 
 export function isComposerFooterCandidate(element, editor, rect, editorRect, sharedRow = null) {
@@ -244,8 +268,9 @@ export function isNativeFlowCacheValid(cache, root, right, getStyle = globalThis
     && cache.right === right
     && cache.lane?.isConnected
     && (cache.before == null || cache.before.isConnected)
-    && root?.parentElement === cache.lane
-    && root?.nextElementSibling === cache.before
+    && (cache.slot || root)?.parentElement === cache.lane
+    && (cache.slot || root)?.nextElementSibling === cache.before
+    && (!cache.slot || root?.parentElement === cache.slot)
     && cache.signature === flowSignature(cache.lane)
   );
 }
@@ -293,9 +318,9 @@ export function resolveNativeFlowPlacement(right, root, toolbar, getStyle = glob
 }
 
 export { PAGE_ACTION_SENTINEL };
-export const INJECTOR_VERSION = 101;
+export const INJECTOR_VERSION = 102;
 
-function installCodexUsageExtension(findUsageTooltipTarget, isUsageTooltipBoundaryCrossing, getUsageFreshness, formatUsageAge, formatRequestTime, calculatePopoverPlacement, selectResponsiveUsageMode, calculateResponsiveMeasurements, calculateExpandedNativeTriggerMaxWidth, stabilizeResponsiveUsageMode, findMutationObserverTarget, classifyComposerMutations, createInjectorEventController, updateElementAttribute, findComposerSurface, findSharedComposerControls, isComposerFooterCandidate, isNativeFlowCacheValid, resolveNativeFlowPlacement, enqueuePageActionTitle, pageActionSentinel, version) {
+function installCodexUsageExtension(findUsageTooltipTarget, isUsageTooltipBoundaryCrossing, getUsageFreshness, formatUsageAge, formatRequestTime, calculatePopoverPlacement, selectResponsiveUsageMode, calculateResponsiveMeasurements, calculateExpandedNativeTriggerMaxWidth, stabilizeResponsiveUsageMode, findMutationObserverTarget, classifyComposerMutations, createInjectorEventController, updateElementAttribute, findComposerSurface, findSharedComposerControls, findSharedLaneControls, measureSharedUsageLane, isComposerFooterCandidate, isNativeFlowCacheValid, resolveNativeFlowPlacement, enqueuePageActionTitle, pageActionSentinel, version) {
   const VERSION = version;
   const GLOBAL = '__CODEX_CCSWITCH_USAGE__';
   const ROOT_ID = 'codex-ccswitch-usage-root';
@@ -315,8 +340,9 @@ function installCodexUsageExtension(findUsageTooltipTarget, isUsageTooltipBounda
     existing.observer?.disconnect();
     existing.themeObserver?.disconnect();
     existing.resizeObserver?.disconnect();
+    existing.sharedControlsObserver?.disconnect();
     for (const mirror of existing.mirrors || []) {
-      mirror.root?.remove();
+      removeUsageRoot(mirror.root);
     }
     for (const timer of existing.layoutTimers || []) clearTimeout(timer);
     if (existing.tooltipTimer) clearTimeout(existing.tooltipTimer);
@@ -330,7 +356,8 @@ function installCodexUsageExtension(findUsageTooltipTarget, isUsageTooltipBounda
     if (existing.layoutFrame) cancelAnimationFrame(existing.layoutFrame);
     if (existing.popoverPositionFrame) cancelAnimationFrame(existing.popoverPositionFrame);
     if (existing.composerSyncFrame) cancelAnimationFrame(existing.composerSyncFrame);
-    existing.root?.remove();
+    if (existing.sharedLaneFrame) cancelAnimationFrame(existing.sharedLaneFrame);
+    removeUsageRoot(existing.root);
     existing.popoverRoot?.remove();
     existing.root = null;
     existing.shadow = null;
@@ -351,6 +378,11 @@ function installCodexUsageExtension(findUsageTooltipTarget, isUsageTooltipBounda
     themeObserver: null,
     resizeObserver: null,
     resizeObservedElements: [],
+    sharedControlsObserver: null,
+    sharedObservedElements: [],
+    sharedControlListDirty: false,
+    sharedPositionTransitions: new Set(),
+    sharedLaneFrame: 0,
     layoutFrame: 0,
     composerSyncFrame: 0,
     popoverOpen: false,
@@ -517,6 +549,7 @@ function installCodexUsageExtension(findUsageTooltipTarget, isUsageTooltipBounda
     :host([data-mode="no-dot"]) .extra,:host([data-mode="no-dot"]) .used,:host([data-mode="no-dot"]) .meter,:host([data-mode="no-dot"]) .status-dot{display:none}
     :host([data-mode="icon"]) .status-dot,:host([data-mode="icon"]) .metric,:host([data-mode="icon"]) .meter,:host([data-mode="icon"]) .message,:host([data-mode="icon"]) .hub-trigger{display:none}
     :host([data-mode="icon"]) .usage{justify-content:center;gap:0}
+    :host([data-lane-collapsed]) .usage{visibility:hidden}
     :host([data-mode="hidden"]){opacity:0!important;visibility:hidden!important;pointer-events:none!important}
   `;
 
@@ -570,9 +603,14 @@ function installCodexUsageExtension(findUsageTooltipTarget, isUsageTooltipBounda
     return mirror;
   }
 
+  function removeUsageRoot(root) {
+    root?.remove();
+    root?.__codexUsageSlot?.remove();
+  }
+
   function removeMirror(mirror) {
     releaseNativeTriggerConstraint(mirror.root);
-    mirror.root?.remove();
+    removeUsageRoot(mirror.root);
     state.mirrors = state.mirrors.filter(item => item !== mirror);
     if (state.popoverAnchor === mirror) state.popoverAnchor = null;
     if (state.tooltipAnchor === mirror) hideUsageTooltip();
@@ -1336,9 +1374,18 @@ function installCodexUsageExtension(findUsageTooltipTarget, isUsageTooltipBounda
     for (const mirror of state.mirrors) mirror.root.__codexUsageNativeFlow = null;
   }
 
-  function placeInNativeFlow(root, { right, sharedRow }) {
+  function placeInNativeFlow(root, { left, right, sharedRow }) {
+    let slot = root.__codexUsageSlot;
+    if (sharedRow && !slot) {
+      slot = document.createElement('div');
+      slot.dataset.codexUsageSlot = '';
+      // Preserve Codex's flex budget without using its elastic spacers as the
+      // visual edges. The absolute usage root does not feed back into sizing.
+      slot.style.cssText = 'position:relative;flex:1 999 399px;min-width:28px;height:28px;';
+      root.__codexUsageSlot = slot;
+    }
     let flow = root.__codexUsageNativeFlow;
-    if (flow?.sharedRow !== sharedRow || !isNativeFlowCacheValid(flow, root, right, getComputedStyle)) {
+    if (flow?.sharedRow !== sharedRow || flow?.left !== left || !isNativeFlowCacheValid(flow, root, right, getComputedStyle)) {
       const { lane, before } = sharedRow
         ? { lane: sharedRow, before: right }
         : resolveNativeFlowPlacement(right, root, findRightToolbar(right), getComputedStyle);
@@ -1347,21 +1394,50 @@ function installCodexUsageExtension(findUsageTooltipTarget, isUsageTooltipBounda
         const style = getComputedStyle(element);
         return [style.display || '', style.flexGrow || '', style.flexShrink || ''].join(':');
       };
-      flow = { right, lane, before, sharedRow, signature: `${signature(lane)}|${signature(lane?.parentElement)}` };
+      flow = { left, right, lane, before, sharedRow, slot: sharedRow ? slot : null, signature: `${signature(lane)}|${signature(lane?.parentElement)}` };
       root.__codexUsageNativeFlow = flow;
     }
     const { lane, before } = flow;
-    if (root.parentElement !== lane || root.nextElementSibling !== before) lane.insertBefore(root, before || null);
-    if (!sharedRow) setStyleIfChanged(lane.style, 'minWidth', '0px');
-    setStyleIfChanged(root.style, 'position', 'relative');
-    setStyleIfChanged(root.style, 'left', '0px');
+    if (sharedRow) {
+      if (slot.parentElement !== lane || slot.nextElementSibling !== before) lane.insertBefore(slot, before);
+      if (root.parentElement !== slot) slot.appendChild(root);
+      setStyleIfChanged(root.style, 'position', 'absolute');
+      setStyleIfChanged(root.style, 'minWidth', '0px');
+    } else {
+      if (root.parentElement !== lane || root.nextElementSibling !== before) lane.insertBefore(root, before || null);
+      slot?.remove();
+      setStyleIfChanged(lane.style, 'minWidth', '0px');
+      root.removeAttribute('data-lane-collapsed');
+      setStyleIfChanged(root.style, 'position', 'relative');
+      setStyleIfChanged(root.style, 'left', '0px');
+      setStyleIfChanged(root.style, 'flex', '1 999 399px');
+      setStyleIfChanged(root.style, 'width', 'auto');
+      setStyleIfChanged(root.style, 'minWidth', '28px');
+      setStyleIfChanged(root.style, 'marginRight', '0px');
+    }
     setStyleIfChanged(root.style, 'top', '0px');
-    setStyleIfChanged(root.style, 'flex', '1 999 399px');
-    setStyleIfChanged(root.style, 'width', 'auto');
-    setStyleIfChanged(root.style, 'minWidth', '28px');
     setStyleIfChanged(root.style, 'maxWidth', 'none');
-    setStyleIfChanged(root.style, 'marginRight', '0px');
     return lane;
+  }
+
+  function getSharedLaneControls(flow) {
+    return flow.controls ||= [findSharedLaneControls(flow.left), findSharedLaneControls(flow.right)];
+  }
+
+  function syncSharedLane(root) {
+    const flow = root?.__codexUsageNativeFlow;
+    if (!flow?.slot?.isConnected || !root.isConnected) return false;
+    const row = flow.lane.getBoundingClientRect();
+    if (row.width <= 0 || row.height <= 0) return false;
+    const [leading, trailing] = getSharedLaneControls(flow);
+    const { inset, width } = measureSharedUsageLane(row, flow.slot.getBoundingClientRect(), leading, trailing);
+    root.toggleAttribute('data-lane-collapsed', width < 28);
+    const left = `${Math.round(inset * 100) / 100}px`;
+    const size = `${Math.round(width * 100) / 100}px`;
+    if (root.style.left === left && root.style.width === size) return false;
+    setStyleIfChanged(root.style, 'left', left);
+    setStyleIfChanged(root.style, 'width', size);
+    return true;
   }
 
   function nativeControlsAfterUsage(root) {
@@ -1536,6 +1612,7 @@ function installCodexUsageExtension(findUsageTooltipTarget, isUsageTooltipBounda
     const parts = footerParts(footer);
     if (!footer?.isConnected || !root?.isConnected || !parts) return;
     placeInNativeFlow(root, parts);
+    syncSharedLane(root);
     const usage = root.__codexUsageElement;
     const previousMode = root.dataset.mode;
     const refresh = root.__codexUsageRefreshButton;
@@ -1580,7 +1657,8 @@ function installCodexUsageExtension(findUsageTooltipTarget, isUsageTooltipBounda
     const popoverAnchorUnavailable = state.popoverOpen
       && state.popoverAnchor?.root === root
       && (
-        (state.popoverMode === 'balance' && mode !== 'icon')
+        root.hasAttribute('data-lane-collapsed')
+        || (state.popoverMode === 'balance' && mode !== 'icon')
         || (state.popoverMode === 'requests' && mode === 'icon')
       );
     if (popoverAnchorUnavailable) {
@@ -1652,15 +1730,54 @@ function installCodexUsageExtension(findUsageTooltipTarget, isUsageTooltipBounda
     return selected !== previousMode;
   }
 
+  function syncSharedLanes(roots) {
+    let needsLayout = false;
+    for (const root of roots) {
+      if (syncSharedLane(root) && rootResizeNeedsLayout(root)) needsLayout = true;
+    }
+    return needsLayout;
+  }
+
   function syncResizeObservation() {
     const elements = [];
+    const sharedRows = [];
     const addInstance = (footer, root) => {
       const parts = footerParts(footer);
       if (!footer?.isConnected || !root?.isConnected || !parts) return;
-      elements.push(footer, parts.left, parts.middle, parts.right, root);
+      const flow = root.__codexUsageNativeFlow;
+      if (!flow?.slot) {
+        elements.push(footer, parts.left, parts.middle, parts.right, root);
+        return;
+      }
+      sharedRows.push(flow);
+      elements.push(footer, flow.lane, flow.slot);
+      // Watch the actual native controls (and their box ancestors), not the
+      // absolute root we update inside the observer.
+      const groups = [flow.left, flow.right];
+      getSharedLaneControls(flow).forEach((controls, index) => {
+        for (const control of controls) {
+          for (let element = control; element && element !== groups[index]; element = element.parentElement) {
+            elements.push(element);
+          }
+        }
+      });
     };
     addInstance(state.footer, state.root);
     for (const mirror of state.mirrors) addInstance(mirror.footer, mirror.root);
+    const sharedElements = sharedRows.flatMap(({ lane, left, right }) => [lane, left, right]);
+    if (sharedElements.length !== state.sharedObservedElements.length
+      || sharedElements.some((element, index) => element !== state.sharedObservedElements[index])) {
+      const observer = state.sharedControlsObserver;
+      observer.disconnect();
+      for (const { lane, left, right } of sharedRows) {
+        observer.observe(lane, { attributes: true, attributeFilter: ['class', 'style', 'hidden'] });
+        for (const group of [left, right]) observer.observe(group, {
+          childList: true, subtree: true, attributes: true,
+          attributeFilter: ['class', 'style', 'hidden', 'role', 'href', 'data-composer-navigation-target'],
+        });
+      }
+      state.sharedObservedElements = sharedElements;
+    }
     const uniqueElements = [...new Set(elements)];
     const roots = [state.root, ...state.mirrors.map(mirror => mirror.root)].filter(Boolean);
     const unchanged = state.resizeObserver
@@ -1676,7 +1793,9 @@ function installCodexUsageExtension(findUsageTooltipTarget, isUsageTooltipBounda
         return flow && !isNativeFlowCacheValid(flow, root, flow.right, getComputedStyle);
       });
       const collapsed = entries.some(entry => (
-        (entry.target === state.footer || entry.target === state.root || state.mirrors.some(mirror => entry.target === mirror.footer || entry.target === mirror.root))
+        (entry.target === state.footer || roots.includes(entry.target)
+          || roots.some(root => entry.target === root.__codexUsageNativeFlow?.slot)
+          || state.mirrors.some(mirror => entry.target === mirror.footer))
         && (entry.contentRect.width <= 0 || entry.contentRect.height <= 0)
       ));
       if (collapsed) {
@@ -1684,8 +1803,8 @@ function installCodexUsageExtension(findUsageTooltipTarget, isUsageTooltipBounda
         if (recovered) scheduleLayout();
         return;
       }
-      if (!rootChanged && !nativeFlowChanged) return;
-      if (nativeFlowChanged || roots.some(rootResizeNeedsLayout)) scheduleLayout();
+      const sharedNeedsLayout = syncSharedLanes(roots);
+      if (sharedNeedsLayout || nativeFlowChanged || (rootChanged && roots.some(rootResizeNeedsLayout))) scheduleLayout();
     });
     state.resizeObservedElements = uniqueElements;
     seedRootResizeSizes(roots);
@@ -1791,6 +1910,49 @@ function installCodexUsageExtension(findUsageTooltipTarget, isUsageTooltipBounda
     return state.popoverOpen;
   };
   state.releaseNativeTriggerConstraints = releaseNativeTriggerConstraints;
+  function scheduleSharedLaneSync() {
+    if (state.sharedLaneFrame) return;
+    state.sharedLaneFrame = requestAnimationFrame(() => {
+      state.sharedLaneFrame = 0;
+      const roots = [state.root, ...state.mirrors.map(mirror => mirror.root)].filter(Boolean);
+      if (state.sharedControlListDirty) {
+        state.sharedControlListDirty = false;
+        for (const root of roots) {
+          const flow = root.__codexUsageNativeFlow;
+          if (flow?.slot) flow.controls = null;
+        }
+        syncResizeObservation();
+      }
+      if (syncSharedLanes(roots)) scheduleLayout();
+      if (state.sharedPositionTransitions.size) scheduleSharedLaneSync();
+    });
+  }
+
+  function trackSharedPositionTransition(event) {
+    // A native control can move without resizing. Only follow positional CSS
+    // transitions on its box or a box ancestor, and stop when they finish.
+    if (event.pseudoElement || !/^(?:transform|translate|left|right|inset.*|margin.*|gap|column-gap)$/.test(event.propertyName)) return;
+    const element = event.target;
+    if (!state.resizeObservedElements.includes(element) && !state.sharedObservedElements.includes(element)) return;
+    if (!state.sharedObservedElements.some(group => group.contains(element))) return;
+    const transition = element.getAnimations().find(animation => animation.transitionProperty === event.propertyName);
+    if (!transition || state.sharedPositionTransitions.has(transition)) return;
+    state.sharedPositionTransitions.add(transition);
+    const done = () => state.sharedPositionTransitions.delete(transition);
+    transition.finished.then(done, done);
+    scheduleSharedLaneSync();
+  }
+
+  state.sharedControlsObserver = new MutationObserver(records => {
+    // Ignore text-only updates; ResizeObserver catches any resulting resize.
+    for (const record of records) {
+      if (record.type === 'childList' && ![...record.addedNodes, ...record.removedNodes].some(node => node.nodeType === 1)) continue;
+      if (record.type === 'childList' || !['class', 'style', 'hidden'].includes(record.attributeName)) {
+        state.sharedControlListDirty = true;
+      }
+      scheduleSharedLaneSync();
+    }
+  });
   state.observer = new MutationObserver(records => {
     const mutationAction = classifyComposerMutations(records, state.footer, state.root);
     if (mutationAction === 'mount') recoverComposerNow();
@@ -1803,6 +1965,7 @@ function installCodexUsageExtension(findUsageTooltipTarget, isUsageTooltipBounda
     attributes: true,
     attributeFilter: ['class', 'style'],
   });
+  document.addEventListener('transitionstart', trackSharedPositionTransition, { capture: true, signal: state.eventController.signal });
   document.addEventListener('pointerdown', event => {
     const path = event.composedPath();
     const nativeModelInteraction = path.some(element => element?.matches?.(NATIVE_MODEL_TRIGGER_SELECTOR));
@@ -1855,7 +2018,7 @@ function installCodexUsageExtension(findUsageTooltipTarget, isUsageTooltipBounda
 }
 
 export function buildInjectorScript() {
-  return `(${installCodexUsageExtension.toString()})(${findUsageTooltipTarget.toString()},${isUsageTooltipBoundaryCrossing.toString()},${getUsageFreshness.toString()},${formatUsageAge.toString()},${formatRequestTime.toString()},${calculatePopoverPlacement.toString()},${selectResponsiveUsageMode.toString()},${calculateResponsiveMeasurements.toString()},${calculateExpandedNativeTriggerMaxWidth.toString()},${stabilizeResponsiveUsageMode.toString()},${findMutationObserverTarget.toString()},${classifyComposerMutations.toString()},${createInjectorEventController.toString()},${updateElementAttribute.toString()},${findComposerSurface.toString()},${findSharedComposerControls.toString()},${isComposerFooterCandidate.toString()},${isNativeFlowCacheValid.toString()},${resolveNativeFlowPlacement.toString()},${enqueuePageActionTitle.toString()},${JSON.stringify(PAGE_ACTION_SENTINEL)},${INJECTOR_VERSION})`;
+  return `(${installCodexUsageExtension.toString()})(${findUsageTooltipTarget.toString()},${isUsageTooltipBoundaryCrossing.toString()},${getUsageFreshness.toString()},${formatUsageAge.toString()},${formatRequestTime.toString()},${calculatePopoverPlacement.toString()},${selectResponsiveUsageMode.toString()},${calculateResponsiveMeasurements.toString()},${calculateExpandedNativeTriggerMaxWidth.toString()},${stabilizeResponsiveUsageMode.toString()},${findMutationObserverTarget.toString()},${classifyComposerMutations.toString()},${createInjectorEventController.toString()},${updateElementAttribute.toString()},${findComposerSurface.toString()},${findSharedComposerControls.toString()},${findSharedLaneControls.toString()},${measureSharedUsageLane.toString()},${isComposerFooterCandidate.toString()},${isNativeFlowCacheValid.toString()},${resolveNativeFlowPlacement.toString()},${enqueuePageActionTitle.toString()},${JSON.stringify(PAGE_ACTION_SENTINEL)},${INJECTOR_VERSION})`;
 }
 
 export const UPDATE_GLOBAL = '__CODEX_CCSWITCH_USAGE__';

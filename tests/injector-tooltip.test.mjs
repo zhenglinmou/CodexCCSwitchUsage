@@ -12,6 +12,7 @@ import {
   findComposerSurface,
   findMutationObserverTarget,
   findSharedComposerControls,
+  measureSharedUsageLane,
   findUsageTooltipTarget,
   getUsageFreshness,
   INJECTOR_VERSION,
@@ -293,11 +294,28 @@ test('two-child responsive footer uses the shared controls row, not the editor g
   row.children.splice(1, 0, element(['data-codex-usage-root']));
   assert.deepEqual(findSharedComposerControls(footer, getStyle), expected, 'the mounted root does not change discovery');
   assert.equal(findSharedComposerControls(element([], [input, row]), getStyle), null, 'unmarked wrapper');
+  row.children.splice(1, 1, element(['data-codex-usage-slot']));
+  assert.deepEqual(findSharedComposerControls(footer, getStyle), expected, 'the flex slot does not change discovery');
   row.style.flexDirection = 'column';
   assert.equal(findSharedComposerControls(footer, getStyle), null, 'not a horizontal lane');
   row.style.flexDirection = 'row';
   row.children.splice(1, 0, element());
   assert.equal(findSharedComposerControls(footer, getStyle), null, 'does not consume another native item');
+});
+
+test('shared lane measures visible controls, not the elastic flex slot', () => {
+  const rect = (left, right, top = 100, bottom = 128) => ({ left, right, top, bottom, width: right - left, height: bottom - top });
+  const control = (box, visibility = 'visible') => ({ visibility, getBoundingClientRect: () => box });
+  const measure = (row, slot, leading, trailing) => measureSharedUsageLane(row, slot, leading, trailing, el => el);
+  const row = rect(0, 700);
+  const slot = rect(110, 415);
+  const leading = [control(rect(0, 28)), control(rect(28, 56.25)), control(rect(120, 150), 'hidden')];
+  const trailing = [control(rect(526.5, 542.5)), control(rect(550, 640)), control(rect(672, 700)), control(rect(410, 450, 150, 180))];
+  assert.deepEqual(measure(row, slot, leading, trailing), { inset: -53.75, width: 470.25 });
+  trailing[0] = control(rect(560, 576));
+  assert.deepEqual(measure(row, slot, leading, trailing), { inset: -53.75, width: 493.75 }, 'a new nearest control shifts the lane with an unchanged slot');
+  assert.deepEqual(measure(row, slot, [], []), { inset: 0, width: 305 }, 'unrecognized groups fall back to the in-flow slot');
+  assert.deepEqual(measure(row, slot, [control(rect(0, 520))], [control(rect(500, 550))]), { inset: 410, width: 0 }, 'never overlap native controls when the lane collapses');
 });
 
 test('replacement of a marked composer control group triggers recovery', () => {
@@ -634,8 +652,8 @@ test('root resize schedules layout only for a responsive-mode or native-flow cha
   assert.match(resizeHelpers, /return selected !== previousMode;/);
   assert.match(resizeObserver, /const rootChanged = hasMeaningfulRootResize\(entries, roots\);/);
   assert.match(resizeObserver, /const nativeFlowChanged = roots\.some\(root => \{/);
-  assert.match(resizeObserver, /if \(!rootChanged && !nativeFlowChanged\) return;/);
-  assert.match(resizeObserver, /if \(nativeFlowChanged \|\| roots\.some\(rootResizeNeedsLayout\)\) scheduleLayout\(\);/);
+  assert.match(resizeObserver, /const sharedNeedsLayout = syncSharedLanes\(roots\);/);
+  assert.match(resizeObserver, /if \(sharedNeedsLayout \|\| nativeFlowChanged \|\| \(rootChanged && roots\.some\(rootResizeNeedsLayout\)\)\) scheduleLayout\(\);/);
   assert.doesNotMatch(resizeObserver, /scheduleRootResizeBurst/);
 });
 
@@ -999,13 +1017,18 @@ test('toolbar fallback preserves the Codex model lane and unwraps the ChatGPT co
 
 test('usage root spans the entire free toolbar lane in every responsive mode', () => {
   const script = buildInjectorScript();
-  const placementSource = sourceSection(script, 'function placeInNativeFlow(root, { right, sharedRow }) {', 'function responsiveMeasurementSignature(');
+  const placementSource = sourceSection(script, 'function placeInNativeFlow(root, { left, right, sharedRow }) {', 'function responsiveMeasurementSignature(');
   const layoutSource = sourceSection(script, 'function layoutRoot(footer, root) {', 'function layout() {');
 
   assert.match(placementSource, /\{ lane: sharedRow, before: right \}/);
   assert.match(placementSource, /\? null : root\.nextElementSibling/);
   assert.match(placementSource, /setStyleIfChanged\(root\.style, 'flex', '1 999 399px'\)/);
   assert.match(placementSource, /setStyleIfChanged\(root\.style, 'maxWidth', 'none'\)/);
+  assert.match(placementSource, /if \(sharedRow\) \{[\s\S]*slot\.appendChild\(root\);[\s\S]*'position', 'absolute'/);
+  assert.match(placementSource, /setStyleIfChanged\(root\.style, 'width', size\)/);
+  assert.match(placementSource, /root\.toggleAttribute\('data-lane-collapsed', width < 28\)/);
+  assert.match(script, /:host\(\[data-lane-collapsed\]\) \.usage\{visibility:hidden\}/);
+  assert.match(layoutSource, /syncSharedLane\(root\);/);
   assert.doesNotMatch(placementSource, /'399px'/);
   assert.doesNotMatch(layoutSource, /mode === 'icon'[\s\S]*root\.style\.(?:flex|width|maxWidth)/);
 });

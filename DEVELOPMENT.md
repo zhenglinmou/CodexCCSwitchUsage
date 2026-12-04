@@ -4,7 +4,7 @@
 
 This document is the operational guide for developing, testing, running, packaging, upgrading, and rolling back CodexCCSwitchUsage on this computer.
 
-The current v3 source metadata is application version `3.0.10`, injector version `101`, and browser-companion version `0.1.28`. Read `package.json` and `browser-companion\manifest.json` when starting a later release; the values below describe the current checkout and are not a substitute for those files.
+The current v3 source metadata is application version `3.0.11`, injector version `102`, and browser-companion version `0.1.28`. Read `package.json` and `browser-companion\manifest.json` when starting a later release; the values below describe the current checkout and are not a substitute for those files.
 
 ## 1. Source of truth and generated copies
 
@@ -208,6 +208,8 @@ left composer controls |          dynamic free lane          | native right cont
 ```
 
 This rule applies to every responsive mode, including the icon-only mode. The root container must continue to fill the entire free lane. Responsive compression hides lower-priority content inside that full-width root; it must not reduce the root to the content width or align it against the native right controls.
+
+In the shared flex-row footer, native controls can leave empty space in elastic wrappers. Keep the flex slot in flow, but size and center the usage root from the actual visible leading and trailing control boxes (including the context-usage indicator). Use resize and scoped mutation events, and follow positional CSS transitions only while they are running. Hide the usage content only if the gap is too narrow to fit its 28px icon.
 
 Do not reintroduce a fixed root `max-width` or an icon-mode `flex: 0 0 28px` root. Visual/runtime verification should compare the visible content-group center with the free-lane center and keep the difference within `0.5px`.
 
@@ -486,7 +488,7 @@ Confirm all three items:
 2. the workspace host was restarted;
 3. `runtime\status.json` shows a connected page and no connection error.
 
-`connectedPages` confirms a CDP connection, not a visible footer. If a composer is visible but the usage UI is missing, verify the live injector version and whether its root is attached. Codex Desktop `26.1123.13983.0` uses a two-child footer variant whose second child is a shared flex row. Injector `101` places the usage root between that row's semantic leading and trailing control groups; legacy footers keep their existing placement.
+`connectedPages` confirms a CDP connection, not a visible footer. If a composer is visible but the usage UI is missing, verify the live injector version and whether its root is attached. Codex Desktop `26.1123.13983.0` uses a two-child footer variant whose second child is a shared flex row. Injector `102` spans the visible gap between the native controls in that row, rather than treating their flex wrappers as the gap boundaries. Legacy footers keep their existing placement.
 
 ### EXE build fails
 
