@@ -143,7 +143,7 @@ export function findMutationObserverTarget(footer, documentNode = globalThis.doc
 }
 
 export function classifyComposerMutations(records, footer, root) {
-  const selector = '.ProseMirror[contenteditable="true"],[contenteditable="true"].ProseMirror,[contenteditable="true"][role="textbox"],[contenteditable="true"][data-lexical-editor="true"],[contenteditable="true"][data-codex-composer="true"],.composer-surface-chrome,[data-composer-surface],[data-composer-surface-variant],[data-composer-footer],[data-composer-footer-responsive],[class*="_footer_"]';
+  const selector = '.ProseMirror[contenteditable="true"],[contenteditable="true"].ProseMirror,[contenteditable="true"][role="textbox"],[contenteditable="true"][data-lexical-editor="true"],[contenteditable="true"][data-codex-composer="true"],.composer-surface-chrome,[data-composer-surface],[data-composer-surface-variant],[data-composer-footer],[data-composer-footer-responsive],[data-composer-leading-controls],[data-composer-trailing-controls],[class*="_footer_"]';
   const stableMount = Boolean(footer?.isConnected && root?.isConnected);
   for (let recordIndex = 0; recordIndex < records.length; recordIndex += 1) {
     const record = records[recordIndex];
@@ -194,11 +194,32 @@ export function findComposerSurface(editor) {
     || null;
 }
 
-export function isComposerFooterCandidate(element, editor, rect, editorRect) {
-  const children = Array.from(element?.children || []);
-  if (!editor || children.length < 3 || !rect || !editorRect) return false;
-  if (rect.width <= 0 || rect.height < 20) return false;
+export function findSharedComposerControls(footer, getStyle = globalThis.getComputedStyle) {
+  if (!footer?.hasAttribute?.('data-composer-footer-responsive') && !footer?.hasAttribute?.('data-composer-footer')) return null;
+  // Codex can put both control groups in one flex row below the input grid item.
+  // Use the semantic groups, not generated CSS class names or button labels.
+  for (const row of [footer, ...footer.children]) {
+    const controls = Array.from(row.children).filter(child => !child.hasAttribute('data-codex-usage-root'));
+    if (controls.length !== 2) continue;
+    const [left, right] = controls;
+    if (!left.hasAttribute('data-composer-leading-controls') || !right.hasAttribute('data-composer-trailing-controls')) continue;
+    const style = getStyle(row);
+    if (style.display === 'flex' && style.flexDirection === 'row') {
+      return { left, middle: row, right, sharedRow: row };
+    }
+  }
+  return null;
+}
 
+export function isComposerFooterCandidate(element, editor, rect, editorRect, sharedRow = null) {
+  if (!editor || !rect || !editorRect || rect.width <= 0 || rect.height < 20) return false;
+  if (sharedRow) {
+    return !sharedRow.contains(editor) && (element.contains(editor) || (
+      sharedRow === element && rect.height <= 52 && rect.top >= editorRect.bottom - 24
+    ));
+  }
+  const children = Array.from(element?.children || []);
+  if (children.length < 3) return false;
   const editorPart = children.find(child => child === editor || child.contains?.(editor));
   const embeddedEditorLayout = Boolean(editorPart && children.filter(child => (
     child !== editorPart
@@ -272,9 +293,9 @@ export function resolveNativeFlowPlacement(right, root, toolbar, getStyle = glob
 }
 
 export { PAGE_ACTION_SENTINEL };
-export const INJECTOR_VERSION = 100;
+export const INJECTOR_VERSION = 101;
 
-function installCodexUsageExtension(findUsageTooltipTarget, isUsageTooltipBoundaryCrossing, getUsageFreshness, formatUsageAge, formatRequestTime, calculatePopoverPlacement, selectResponsiveUsageMode, calculateResponsiveMeasurements, calculateExpandedNativeTriggerMaxWidth, stabilizeResponsiveUsageMode, findMutationObserverTarget, classifyComposerMutations, createInjectorEventController, updateElementAttribute, findComposerSurface, isComposerFooterCandidate, isNativeFlowCacheValid, resolveNativeFlowPlacement, enqueuePageActionTitle, pageActionSentinel, version) {
+function installCodexUsageExtension(findUsageTooltipTarget, isUsageTooltipBoundaryCrossing, getUsageFreshness, formatUsageAge, formatRequestTime, calculatePopoverPlacement, selectResponsiveUsageMode, calculateResponsiveMeasurements, calculateExpandedNativeTriggerMaxWidth, stabilizeResponsiveUsageMode, findMutationObserverTarget, classifyComposerMutations, createInjectorEventController, updateElementAttribute, findComposerSurface, findSharedComposerControls, isComposerFooterCandidate, isNativeFlowCacheValid, resolveNativeFlowPlacement, enqueuePageActionTitle, pageActionSentinel, version) {
   const VERSION = version;
   const GLOBAL = '__CODEX_CCSWITCH_USAGE__';
   const ROOT_ID = 'codex-ccswitch-usage-root';
@@ -397,6 +418,8 @@ function installCodexUsageExtension(findUsageTooltipTarget, isUsageTooltipBounda
   ]);
 
   function footerParts(footer) {
+    const sharedControls = findSharedComposerControls(footer);
+    if (sharedControls) return sharedControls;
     const children = footer?.children;
     if (!children || children.length < 3) return null;
     return { left: children[0], middle: children[1], right: children[children.length - 1] };
@@ -415,7 +438,7 @@ function installCodexUsageExtension(findUsageTooltipTarget, isUsageTooltipBounda
         const parts = footerParts(element);
         if (!parts) continue;
         const rect = element.getBoundingClientRect();
-        if (!isComposerFooterCandidate(element, editor, rect, editorRect)) continue;
+        if (!isComposerFooterCandidate(element, editor, rect, editorRect, parts.sharedRow)) continue;
         const className = String(element.className || '');
         let score = 0;
         if (element.hasAttribute('data-composer-footer')) score += 8;
@@ -543,8 +566,6 @@ function installCodexUsageExtension(findUsageTooltipTarget, isUsageTooltipBounda
     content.id = 'content';
     shadow.appendChild(content);
     const mirror = { footer, root, shadow };
-    const parts = footerParts(footer);
-    placeInNativeFlow(root, parts.right);
     state.mirrors.push(mirror);
     return mirror;
   }
@@ -792,7 +813,7 @@ function installCodexUsageExtension(findUsageTooltipTarget, isUsageTooltipBounda
         continue;
       }
       if (!mirror) mirror = createMirror(footer);
-      placeInNativeFlow(mirror.root, parts.right);
+      placeInNativeFlow(mirror.root, parts);
     }
     syncResizeObservation();
   }
@@ -1315,22 +1336,23 @@ function installCodexUsageExtension(findUsageTooltipTarget, isUsageTooltipBounda
     for (const mirror of state.mirrors) mirror.root.__codexUsageNativeFlow = null;
   }
 
-  function placeInNativeFlow(root, right) {
+  function placeInNativeFlow(root, { right, sharedRow }) {
     let flow = root.__codexUsageNativeFlow;
-    if (!isNativeFlowCacheValid(flow, root, right, getComputedStyle)) {
-      const toolbar = findRightToolbar(right);
-      const { lane, before } = resolveNativeFlowPlacement(right, root, toolbar, getComputedStyle);
+    if (flow?.sharedRow !== sharedRow || !isNativeFlowCacheValid(flow, root, right, getComputedStyle)) {
+      const { lane, before } = sharedRow
+        ? { lane: sharedRow, before: right }
+        : resolveNativeFlowPlacement(right, root, findRightToolbar(right), getComputedStyle);
       const signature = element => {
         if (!element) return '';
         const style = getComputedStyle(element);
         return [style.display || '', style.flexGrow || '', style.flexShrink || ''].join(':');
       };
-      flow = { right, lane, before, signature: `${signature(lane)}|${signature(lane?.parentElement)}` };
+      flow = { right, lane, before, sharedRow, signature: `${signature(lane)}|${signature(lane?.parentElement)}` };
       root.__codexUsageNativeFlow = flow;
     }
     const { lane, before } = flow;
     if (root.parentElement !== lane || root.nextElementSibling !== before) lane.insertBefore(root, before || null);
-    setStyleIfChanged(lane.style, 'minWidth', '0px');
+    if (!sharedRow) setStyleIfChanged(lane.style, 'minWidth', '0px');
     setStyleIfChanged(root.style, 'position', 'relative');
     setStyleIfChanged(root.style, 'left', '0px');
     setStyleIfChanged(root.style, 'top', '0px');
@@ -1340,6 +1362,13 @@ function installCodexUsageExtension(findUsageTooltipTarget, isUsageTooltipBounda
     setStyleIfChanged(root.style, 'maxWidth', 'none');
     setStyleIfChanged(root.style, 'marginRight', '0px');
     return lane;
+  }
+
+  function nativeControlsAfterUsage(root) {
+    // In the shared flex row the root already takes only the space between
+    // the native groups. The trailing marker may be display:contents, so it
+    // is neither a geometry boundary nor a native trigger constraint box.
+    return root.__codexUsageNativeFlow?.sharedRow ? null : root.nextElementSibling;
   }
 
   function expandedNativeTrigger(native) {
@@ -1390,7 +1419,7 @@ function installCodexUsageExtension(findUsageTooltipTarget, isUsageTooltipBounda
   function nativeTriggerConstraintNeedsSync(root) {
     if (!root?.isConnected) return false;
     const constraint = root.__codexUsageNativeTriggerConstraint;
-    const native = root.nextElementSibling;
+    const native = nativeControlsAfterUsage(root);
     const trigger = expandedNativeTrigger(native);
     if (!trigger || (constraint && constraint.trigger !== trigger)) return Boolean(constraint);
     const measurement = nativeTriggerConstraintMeasurement(root, native, trigger);
@@ -1506,12 +1535,11 @@ function installCodexUsageExtension(findUsageTooltipTarget, isUsageTooltipBounda
   function layoutRoot(footer, root) {
     const parts = footerParts(footer);
     if (!footer?.isConnected || !root?.isConnected || !parts) return;
-    const { right } = parts;
-    placeInNativeFlow(root, right);
+    placeInNativeFlow(root, parts);
     const usage = root.__codexUsageElement;
     const previousMode = root.dataset.mode;
     const refresh = root.__codexUsageRefreshButton;
-    const native = root.nextElementSibling;
+    const native = nativeControlsAfterUsage(root);
     if (!usage) return;
     syncNativeTriggerConstraint(root, native);
     const signature = responsiveMeasurementSignature(root);
@@ -1698,7 +1726,7 @@ function installCodexUsageExtension(findUsageTooltipTarget, isUsageTooltipBounda
     }
     let root = document.getElementById(ROOT_ID);
     if (!root) root = createRoot();
-    placeInNativeFlow(root, parts.right);
+    placeInNativeFlow(root, parts);
     state.footer = footer;
     observeRelevantMutations();
     render(footers);
@@ -1827,7 +1855,7 @@ function installCodexUsageExtension(findUsageTooltipTarget, isUsageTooltipBounda
 }
 
 export function buildInjectorScript() {
-  return `(${installCodexUsageExtension.toString()})(${findUsageTooltipTarget.toString()},${isUsageTooltipBoundaryCrossing.toString()},${getUsageFreshness.toString()},${formatUsageAge.toString()},${formatRequestTime.toString()},${calculatePopoverPlacement.toString()},${selectResponsiveUsageMode.toString()},${calculateResponsiveMeasurements.toString()},${calculateExpandedNativeTriggerMaxWidth.toString()},${stabilizeResponsiveUsageMode.toString()},${findMutationObserverTarget.toString()},${classifyComposerMutations.toString()},${createInjectorEventController.toString()},${updateElementAttribute.toString()},${findComposerSurface.toString()},${isComposerFooterCandidate.toString()},${isNativeFlowCacheValid.toString()},${resolveNativeFlowPlacement.toString()},${enqueuePageActionTitle.toString()},${JSON.stringify(PAGE_ACTION_SENTINEL)},${INJECTOR_VERSION})`;
+  return `(${installCodexUsageExtension.toString()})(${findUsageTooltipTarget.toString()},${isUsageTooltipBoundaryCrossing.toString()},${getUsageFreshness.toString()},${formatUsageAge.toString()},${formatRequestTime.toString()},${calculatePopoverPlacement.toString()},${selectResponsiveUsageMode.toString()},${calculateResponsiveMeasurements.toString()},${calculateExpandedNativeTriggerMaxWidth.toString()},${stabilizeResponsiveUsageMode.toString()},${findMutationObserverTarget.toString()},${classifyComposerMutations.toString()},${createInjectorEventController.toString()},${updateElementAttribute.toString()},${findComposerSurface.toString()},${findSharedComposerControls.toString()},${isComposerFooterCandidate.toString()},${isNativeFlowCacheValid.toString()},${resolveNativeFlowPlacement.toString()},${enqueuePageActionTitle.toString()},${JSON.stringify(PAGE_ACTION_SENTINEL)},${INJECTOR_VERSION})`;
 }
 
 export const UPDATE_GLOBAL = '__CODEX_CCSWITCH_USAGE__';

@@ -11,6 +11,7 @@ import {
   createInjectorEventController,
   findComposerSurface,
   findMutationObserverTarget,
+  findSharedComposerControls,
   findUsageTooltipTarget,
   getUsageFreshness,
   INJECTOR_VERSION,
@@ -265,6 +266,47 @@ test('composer footer detection accepts the embedded-editor grid and rejects its
     ),
     true,
   );
+});
+
+test('two-child responsive footer uses the shared controls row, not the editor grid item', () => {
+  const element = (attributes = [], children = [], style = {}) => ({
+    children,
+    style,
+    hasAttribute: name => attributes.includes(name),
+    contains: node => children.some(child => child === node || child.contains(node)),
+  });
+  const editor = element();
+  const input = element([], [editor]);
+  const left = element(['data-composer-leading-controls'], [], { display: 'contents' });
+  const right = element(['data-composer-trailing-controls'], [], { display: 'contents' });
+  const row = element([], [left, right], { display: 'flex', flexDirection: 'row' });
+  const footer = element(['data-composer-footer-responsive'], [input, row], { display: 'grid' });
+  const getStyle = node => node.style;
+  const footerRect = { width: 736, height: 76, top: 920 };
+  const editorRect = { bottom: 960 };
+
+  assert.equal(isComposerFooterCandidate(footer, editor, footerRect, editorRect), false);
+  const expected = { left, middle: row, right, sharedRow: row };
+  assert.deepEqual(findSharedComposerControls(footer, getStyle), expected);
+  assert.equal(isComposerFooterCandidate(footer, editor, footerRect, editorRect, row), true);
+  assert.equal(isComposerFooterCandidate(footer, element(), footerRect, editorRect, row), false);
+  row.children.splice(1, 0, element(['data-codex-usage-root']));
+  assert.deepEqual(findSharedComposerControls(footer, getStyle), expected, 'the mounted root does not change discovery');
+  assert.equal(findSharedComposerControls(element([], [input, row]), getStyle), null, 'unmarked wrapper');
+  row.style.flexDirection = 'column';
+  assert.equal(findSharedComposerControls(footer, getStyle), null, 'not a horizontal lane');
+  row.style.flexDirection = 'row';
+  row.children.splice(1, 0, element());
+  assert.equal(findSharedComposerControls(footer, getStyle), null, 'does not consume another native item');
+});
+
+test('replacement of a marked composer control group triggers recovery', () => {
+  const trailingControls = {
+    nodeType: 1,
+    matches: selector => selector.includes('[data-composer-trailing-controls]'),
+  };
+  const mounted = { isConnected: true };
+  assert.equal(classifyComposerMutations([{ addedNodes: [trailingControls], removedNodes: [] }], mounted, mounted), 'mount');
 });
 
 test('composer discovery supports the Codex 26.730 responsive layout attributes', () => {
@@ -957,9 +999,11 @@ test('toolbar fallback preserves the Codex model lane and unwraps the ChatGPT co
 
 test('usage root spans the entire free toolbar lane in every responsive mode', () => {
   const script = buildInjectorScript();
-  const placementSource = sourceSection(script, 'function placeInNativeFlow(root, right) {', 'function responsiveMeasurementSignature(');
+  const placementSource = sourceSection(script, 'function placeInNativeFlow(root, { right, sharedRow }) {', 'function responsiveMeasurementSignature(');
   const layoutSource = sourceSection(script, 'function layoutRoot(footer, root) {', 'function layout() {');
 
+  assert.match(placementSource, /\{ lane: sharedRow, before: right \}/);
+  assert.match(placementSource, /\? null : root\.nextElementSibling/);
   assert.match(placementSource, /setStyleIfChanged\(root\.style, 'flex', '1 999 399px'\)/);
   assert.match(placementSource, /setStyleIfChanged\(root\.style, 'maxWidth', 'none'\)/);
   assert.doesNotMatch(placementSource, /'399px'/);

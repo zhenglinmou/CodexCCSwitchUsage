@@ -4,7 +4,7 @@
 
 This document is the operational guide for developing, testing, running, packaging, upgrading, and rolling back CodexCCSwitchUsage on this computer.
 
-The current v3 source metadata is application version `3.0.9`, injector version `100`, and browser-companion version `0.1.28`. Read `package.json` and `browser-companion\manifest.json` when starting a later release; the values below describe the current checkout and are not a substitute for those files.
+The current v3 source metadata is application version `3.0.10`, injector version `101`, and browser-companion version `0.1.28`. Read `package.json` and `browser-companion\manifest.json` when starting a later release; the values below describe the current checkout and are not a substitute for those files.
 
 ## 1. Source of truth and generated copies
 
@@ -485,6 +485,8 @@ Confirm all three items:
 1. `INJECTOR_VERSION` was incremented;
 2. the workspace host was restarted;
 3. `runtime\status.json` shows a connected page and no connection error.
+
+`connectedPages` confirms a CDP connection, not a visible footer. If a composer is visible but the usage UI is missing, verify the live injector version and whether its root is attached. Codex Desktop `26.1123.13983.0` uses a two-child footer variant whose second child is a shared flex row. Injector `101` places the usage root between that row's semantic leading and trailing control groups; legacy footers keep their existing placement.
 
 ### EXE build fails
 
