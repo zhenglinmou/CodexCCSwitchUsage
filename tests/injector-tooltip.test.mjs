@@ -506,8 +506,10 @@ test('injector reuses number formatting and reduced-motion query objects', () =>
 });
 
 test('primary and mirror layouts share one ResizeObserver', () => {
-  const script = buildInjectorScript();
-  assert.equal((script.match(/new ResizeObserver/g) || []).length, 1);
+  const layoutObservation = sourceSection(buildInjectorScript(), 'function syncResizeObservation()', 'function resetTransientUiForMissingComposer()');
+  assert.equal((layoutObservation.match(/new ResizeObserver/g) || []).length, 1);
+  assert.match(layoutObservation, /addInstance\(state\.footer, state\.root\)/);
+  assert.match(layoutObservation, /for \(const mirror of state\.mirrors\) addInstance\(mirror\.footer, mirror\.root\)/);
 });
 
 test('usage shadows share a stylesheet and keep a style-element fallback', () => {
@@ -630,6 +632,47 @@ test('a collapsed observed composer enters immediate recovery', () => {
     resizeObserver.indexOf('recoverComposerNow()') < resizeObserver.indexOf('scheduleLayout()'),
     'recovery must run before the next layout frame is requested',
   );
+});
+
+test('a retained editor revealed after the previous composer collapses triggers one recovery', () => {
+  const helpers = sourceSection(buildInjectorScript(), 'function syncComposerVisibilityObservation(', 'function recoverOnActivation()');
+  const previousEditor = {};
+  const nextEditor = {};
+  const observed = new Map();
+  const frames = [];
+  let recoveries = 0;
+  const state = {
+    composerEditorVisibility: new Map(),
+    composerSyncFrame: 0,
+    composerVisibilityObserver: {
+      observe: (editor, options) => observed.set(editor, options),
+      unobserve: editor => observed.delete(editor),
+    },
+  };
+  const { syncComposerVisibilityObservation, onComposerVisibilityResize } = new Function(
+    'state', 'requestAnimationFrame', 'recoverComposerNow',
+    `${helpers}\nreturn { syncComposerVisibilityObservation, onComposerVisibilityResize };`,
+  )(state, callback => frames.push(callback), () => { recoveries += 1; });
+  const resize = (target, inlineSize, blockSize) => onComposerVisibilityResize([
+    { target, borderBoxSize: [{ inlineSize, blockSize }] },
+  ]);
+
+  syncComposerVisibilityObservation(new Map([[previousEditor, true], [nextEditor, false]]));
+  assert.deepEqual(observed.get(nextEditor), { box: 'border-box' });
+  resize(previousEditor, 630, 60);
+  resize(previousEditor, 0, 0);
+  assert.equal(frames.length, 0);
+
+  resize(nextEditor, 630, 40);
+  resize(nextEditor, 630, 60);
+  assert.equal(frames.length, 1);
+  frames.shift()();
+  assert.equal(recoveries, 1);
+
+  syncComposerVisibilityObservation(new Map([[nextEditor, true]]));
+  assert.equal(observed.has(previousEditor), false);
+  resize(previousEditor, 630, 40);
+  assert.equal(frames.length, 0);
 });
 
 test('root resize schedules layout only for a responsive-mode or native-flow change', () => {

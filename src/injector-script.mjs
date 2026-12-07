@@ -318,7 +318,7 @@ export function resolveNativeFlowPlacement(right, root, toolbar, getStyle = glob
 }
 
 export { PAGE_ACTION_SENTINEL };
-export const INJECTOR_VERSION = 102;
+export const INJECTOR_VERSION = 103;
 
 function installCodexUsageExtension(findUsageTooltipTarget, isUsageTooltipBoundaryCrossing, getUsageFreshness, formatUsageAge, formatRequestTime, calculatePopoverPlacement, selectResponsiveUsageMode, calculateResponsiveMeasurements, calculateExpandedNativeTriggerMaxWidth, stabilizeResponsiveUsageMode, findMutationObserverTarget, classifyComposerMutations, createInjectorEventController, updateElementAttribute, findComposerSurface, findSharedComposerControls, findSharedLaneControls, measureSharedUsageLane, isComposerFooterCandidate, isNativeFlowCacheValid, resolveNativeFlowPlacement, enqueuePageActionTitle, pageActionSentinel, version) {
   const VERSION = version;
@@ -340,6 +340,7 @@ function installCodexUsageExtension(findUsageTooltipTarget, isUsageTooltipBounda
     existing.observer?.disconnect();
     existing.themeObserver?.disconnect();
     existing.resizeObserver?.disconnect();
+    existing.composerVisibilityObserver?.disconnect();
     existing.sharedControlsObserver?.disconnect();
     for (const mirror of existing.mirrors || []) {
       removeUsageRoot(mirror.root);
@@ -378,6 +379,8 @@ function installCodexUsageExtension(findUsageTooltipTarget, isUsageTooltipBounda
     themeObserver: null,
     resizeObserver: null,
     resizeObservedElements: [],
+    composerVisibilityObserver: null,
+    composerEditorVisibility: new Map(),
     sharedControlsObserver: null,
     sharedObservedElements: [],
     sharedControlListDirty: false,
@@ -503,14 +506,18 @@ function installCodexUsageExtension(findUsageTooltipTarget, isUsageTooltipBounda
       '[contenteditable="true"][data-codex-composer="true"]',
     ].join(','))];
     const footers = [];
+    const editorVisibility = new Map();
     for (const editor of editors) {
       const editorRect = editor.getBoundingClientRect();
-      if (!editor.isConnected || editorRect.width <= 0 || editorRect.height <= 0) continue;
+      const visible = editor.isConnected && editorRect.width > 0 && editorRect.height > 0;
+      editorVisibility.set(editor, visible);
+      if (!visible) continue;
       const surface = findComposerSurface(editor);
       if (!surface) continue;
       const footer = findComposerFooter(surface, editor);
       if (footer && !footers.includes(footer)) footers.push(footer);
     }
+    syncComposerVisibilityObservation(editorVisibility);
     return footers;
   }
 
@@ -1861,8 +1868,31 @@ function installCodexUsageExtension(findUsageTooltipTarget, isUsageTooltipBounda
     return mounted;
   }
 
+  function syncComposerVisibilityObservation(editorVisibility) {
+    for (const editor of state.composerEditorVisibility.keys()) {
+      if (!editorVisibility.has(editor)) state.composerVisibilityObserver.unobserve(editor);
+    }
+    for (const editor of editorVisibility.keys()) {
+      if (!state.composerEditorVisibility.has(editor)) state.composerVisibilityObserver.observe(editor, { box: 'border-box' });
+    }
+    state.composerEditorVisibility = editorVisibility;
+  }
+
+  function onComposerVisibilityResize(entries) {
+    // Codex can reveal a retained chat after the previous footer has already collapsed.
+    // An editor going from zero to positive size still needs discovery in that case.
+    let revealed = false;
+    for (const { target, borderBoxSize: [size] } of entries) {
+      const previous = state.composerEditorVisibility.get(target);
+      if (previous === undefined) continue;
+      const visible = size.inlineSize > 0 && size.blockSize > 0;
+      state.composerEditorVisibility.set(target, visible);
+      if (visible && !previous) revealed = true;
+    }
+    if (revealed) scheduleComposerSync();
+  }
+
   function scheduleComposerSync() {
-    if (state.footer?.isConnected && state.root?.isConnected && footerParts(state.footer)) return;
     if (state.composerSyncFrame) return;
     state.composerSyncFrame = requestAnimationFrame(() => {
       state.composerSyncFrame = 0;
@@ -1871,6 +1901,7 @@ function installCodexUsageExtension(findUsageTooltipTarget, isUsageTooltipBounda
   }
 
   function recoverOnActivation() {
+    if (state.footer?.isConnected && state.root?.isConnected && footerParts(state.footer)) return;
     scheduleComposerSync();
   }
 
@@ -1943,6 +1974,7 @@ function installCodexUsageExtension(findUsageTooltipTarget, isUsageTooltipBounda
     scheduleSharedLaneSync();
   }
 
+  state.composerVisibilityObserver = new ResizeObserver(onComposerVisibilityResize);
   state.sharedControlsObserver = new MutationObserver(records => {
     // Ignore text-only updates; ResizeObserver catches any resulting resize.
     for (const record of records) {
@@ -2007,9 +2039,9 @@ function installCodexUsageExtension(findUsageTooltipTarget, isUsageTooltipBounda
   window.visualViewport?.addEventListener?.('resize', handleViewportChange, { passive: true, signal: state.eventController.signal });
   window.addEventListener('pageshow', recoverOnActivation, { signal: state.eventController.signal });
   window.addEventListener('focus', recoverOnActivation, { signal: state.eventController.signal });
-  window.addEventListener('popstate', scheduleComposerSync, { signal: state.eventController.signal });
-  window.addEventListener('hashchange', scheduleComposerSync, { signal: state.eventController.signal });
-  window.navigation?.addEventListener?.('navigatesuccess', scheduleComposerSync, { signal: state.eventController.signal });
+  window.addEventListener('popstate', recoverOnActivation, { signal: state.eventController.signal });
+  window.addEventListener('hashchange', recoverOnActivation, { signal: state.eventController.signal });
+  window.navigation?.addEventListener?.('navigatesuccess', recoverOnActivation, { signal: state.eventController.signal });
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') recoverOnActivation();
   }, { signal: state.eventController.signal });
