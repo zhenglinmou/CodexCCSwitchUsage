@@ -335,7 +335,7 @@ test('composer discovery supports the Codex 26.730 responsive layout attributes'
     'const usageStyles = `',
   );
 
-  assert.match(discovery, /\[contenteditable="true"\]\[data-codex-composer="true"\]/);
+  assert.match(script, /\[contenteditable="true"\]\[data-codex-composer="true"\]/);
   assert.match(script, /\[data-composer-surface-variant\]/);
   assert.match(discovery, /findComposerSurface\(editor\)/);
   assert.match(discovery, /\[data-composer-footer-responsive\]/);
@@ -545,6 +545,8 @@ test('mutation observer follows a stable ancestor that survives main replacement
   assert.equal(findMutationObserverTarget(footerInComposer, documentNode), composerParent);
   assert.equal(findMutationObserverTarget(null, documentNode), mainParent);
   assert.equal(findMutationObserverTarget(null, bodyOnlyDocumentNode), body);
+  const appRoot = { name: 'app-root' };
+  assert.equal(findMutationObserverTarget(null, { ...documentNode, getElementById: () => appRoot }), appRoot);
 });
 
 test('initial mount waits for lifecycle events without retry polling', () => {
@@ -557,21 +559,18 @@ test('initial mount waits for lifecycle events without retry polling', () => {
 
 test('injector coordinates theme, navigation, visibility and activation recovery', () => {
   const source = fs.readFileSync(new URL('../src/injector-script.mjs', import.meta.url), 'utf8');
-  const activation = sourceSection(source, 'function recoverOnActivation()', 'state.update = payload =>');
-
   assert.match(source, /state\.themeObserver = new MutationObserver/);
   assert.match(source, /attributeFilter: \['class', 'style'\]/);
   assert.doesNotMatch(source, /function scheduleMountRecovery|const mountRetryDelays/);
-  assert.match(source, /window\.addEventListener\('pageshow', recoverOnActivation/);
-  assert.match(source, /window\.addEventListener\('focus', recoverOnActivation/);
+  assert.match(source, /window\.addEventListener\('pageshow', maintainComposer/);
+  assert.match(source, /window\.addEventListener\('focus', maintainComposer/);
   assert.match(source, /window\.addEventListener\('popstate'/);
   assert.match(source, /window\.navigation\?\.addEventListener\?\.\('navigatesuccess'/);
   assert.match(source, /document\.addEventListener\('visibilitychange'/);
   assert.doesNotMatch(source, /document\.addEventListener\('click'/);
   assert.match(source, /new ResizeObserver\(entries =>/);
-  assert.match(activation, /scheduleComposerSync\(\)/);
-  assert.doesNotMatch(activation, /scheduleLayout\(\)/);
-  assert.doesNotMatch(activation, /invalidateResponsiveMeasurements\(\)/);
+  assert.match(source, /setInterval\(maintainComposer, COMPOSER_HEALTH_CHECK_MS\)/);
+  assert.match(source, /clearInterval\(existing\.composerHealthTimer\)/);
 });
 
 test('mutation classifier mounts only for composer lifecycle changes', () => {
@@ -619,6 +618,28 @@ test('every composer lifecycle mutation synchronizes immediately', () => {
   );
 });
 
+test('an attribute-only chat handoff mounts and lays out usage in the observer callback', () => {
+  const script = buildInjectorScript();
+  const observer = sourceSection(script, 'state.observer = new MutationObserver(records => {', 'observeRelevantMutations();');
+  const recovery = sourceSection(script, 'function recoverComposerNow(', 'function syncComposerVisibilityObservation(');
+  const state = { composerSyncFrame: 10, layoutFrame: 11 };
+  const calls = [];
+  const mount = (force, deferLayout) => { calls.push(['mount', force, deferLayout]); return true; };
+  const attribute = 'data-app-shell-active-page';
+  const onMutation = new Function(
+    'state', 'MutationObserver', 'ACTIVE_PAGE_ATTRIBUTE', 'classifyComposerMutations', 'mount', 'cancelAnimationFrame', 'renderLayout',
+    `${recovery}\n${observer}\nreturn state.observer.callback;`,
+  )(
+    state, class { constructor(callback) { this.callback = callback; } }, attribute,
+    () => { throw new Error('The active-page handoff should take precedence over child mutations'); },
+    mount, frame => calls.push(['cancel', frame]), () => calls.push(['layout']),
+  );
+
+  assert.match(script, /attributeFilter: \[ACTIVE_PAGE_ATTRIBUTE\]/);
+  onMutation([{ type: 'childList' }, { type: 'attributes', attributeName: attribute }]);
+  assert.deepEqual(calls, [['mount', true, false], ['cancel', 10], ['cancel', 11], ['layout']]);
+});
+
 test('a collapsed observed composer enters immediate recovery', () => {
   const script = buildInjectorScript();
   const resizeObserver = sourceSection(
@@ -635,7 +656,7 @@ test('a collapsed observed composer enters immediate recovery', () => {
 });
 
 test('a retained editor revealed after the previous composer collapses triggers one recovery', () => {
-  const helpers = sourceSection(buildInjectorScript(), 'function syncComposerVisibilityObservation(', 'function recoverOnActivation()');
+  const helpers = sourceSection(buildInjectorScript(), 'function syncComposerVisibilityObservation(', 'function hasVisibleComposerMount()');
   const previousEditor = {};
   const nextEditor = {};
   const observed = new Map();
@@ -675,6 +696,52 @@ test('a retained editor revealed after the previous composer collapses triggers 
   assert.equal(frames.length, 0);
 });
 
+test('composer health check recovers stale mounts and collapsed lanes without laying out healthy ones', () => {
+  const script = buildInjectorScript();
+  const visibility = sourceSection(script, 'function isComposerVisible(', 'function findFooters()');
+  const recovery = sourceSection(script, 'function hasVisibleComposerMount()', 'state.update = payload =>');
+  const box = {
+    isConnected: true,
+    checkVisibility: () => true,
+    getBoundingClientRect: () => ({ width: 600, height: 28 }),
+  };
+  const calls = [];
+  const root = { ...box, __codexUsageElement: {}, hasAttribute: () => false };
+  const footer = { ...box, contains: node => node === root };
+  const lane = { ...box };
+  const before = {};
+  const slot = { parentElement: lane, nextElementSibling: before };
+  Object.assign(root, { parentElement: slot, __codexUsageNativeFlow: { slot, lane, before } });
+  const editor = { ...box };
+  const state = { footer, root, mirrors: [] };
+  const document = { visibilityState: 'visible', querySelectorAll: () => { calls.push('search'); return [editor]; } };
+  let laneRestored = true;
+  const maintainComposer = new Function(
+    'state', 'document', 'COMPOSER_EDITOR_SELECTOR', 'scheduleComposerSync', 'scheduleLayout', 'syncSharedLane',
+    `${visibility}\n${recovery}\nreturn maintainComposer;`,
+  )(state, document, 'editor', () => calls.push('mount'), () => calls.push('layout'), () => { calls.push('measure'); return laneRestored; });
+
+  maintainComposer();
+  assert.deepEqual(calls.splice(0), []);
+  footer.checkVisibility = () => false;
+  maintainComposer();
+  assert.deepEqual(calls.splice(0), ['search', 'mount']);
+  editor.checkVisibility = () => false;
+  maintainComposer();
+  assert.deepEqual(calls.splice(0), ['search']);
+
+  footer.checkVisibility = () => true;
+  root.hasAttribute = name => name === 'data-lane-collapsed';
+  maintainComposer();
+  assert.deepEqual(calls.splice(0), ['measure', 'layout']);
+  laneRestored = false;
+  maintainComposer();
+  assert.deepEqual(calls.splice(0), ['measure']);
+  document.visibilityState = 'hidden';
+  maintainComposer();
+  assert.deepEqual(calls, []);
+});
+
 test('root resize schedules layout only for a responsive-mode or native-flow change', () => {
   const script = buildInjectorScript();
   const resizeHelpers = sourceSection(
@@ -710,7 +777,7 @@ test('initial root observation is seeded and subpixel changes do not start a res
   const resizeSync = sourceSection(
     script,
     'function syncResizeObservation() {',
-    'function mount(forceScan = false) {',
+    'function mount(forceScan = false, deferLayout = true) {',
   );
 
   assert.match(script, /rootResizeSizes: new WeakMap\(\)/);
@@ -926,12 +993,12 @@ test('render fast path only writes changed element attributes', () => {
 test('render coalesces geometry work through one animation frame', () => {
   const script = buildInjectorScript();
   const renderSource = sourceSection(script, 'function render(footers = null, shouldScheduleLayout = true) {', 'function findRightToolbar(');
-  const schedulerSource = sourceSection(script, 'function scheduleLayout() {', 'function observeRelevantMutations() {');
+  const schedulerSource = sourceSection(script, 'function renderLayout() {', 'function observeRelevantMutations() {');
 
   assert.match(renderSource, /scheduleLayout\(\);/);
   assert.doesNotMatch(renderSource, /\blayout\(\);/);
   assert.match(schedulerSource, /if \(state\.layoutFrame\) return;/);
-  assert.match(schedulerSource, /state\.layoutFrame = requestAnimationFrame\(\(\) => \{/);
+  assert.match(schedulerSource, /state\.layoutFrame = requestAnimationFrame\(renderLayout\)/);
   assert.match(schedulerSource, /state\.layoutFrame = 0;\s+layout\(\);/);
 });
 
@@ -1069,7 +1136,8 @@ test('usage root spans the entire free toolbar lane in every responsive mode', (
   assert.match(placementSource, /setStyleIfChanged\(root\.style, 'maxWidth', 'none'\)/);
   assert.match(placementSource, /if \(sharedRow\) \{[\s\S]*slot\.appendChild\(root\);[\s\S]*'position', 'absolute'/);
   assert.match(placementSource, /setStyleIfChanged\(root\.style, 'width', size\)/);
-  assert.match(placementSource, /root\.toggleAttribute\('data-lane-collapsed', width < 28\)/);
+  assert.match(placementSource, /const collapsed = width < 28;/);
+  assert.match(placementSource, /root\.toggleAttribute\('data-lane-collapsed', collapsed\)/);
   assert.match(script, /:host\(\[data-lane-collapsed\]\) \.usage\{visibility:hidden\}/);
   assert.match(layoutSource, /syncSharedLane\(root\);/);
   assert.doesNotMatch(placementSource, /'399px'/);

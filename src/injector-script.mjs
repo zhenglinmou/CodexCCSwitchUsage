@@ -131,7 +131,7 @@ export function stabilizeResponsiveUsageMode(
 export function findMutationObserverTarget(footer, documentNode = globalThis.document) {
   const mainSelector = 'main,[role="main"],[data-codex-main]';
   const composerSelector = '.composer-surface-chrome,[data-composer-surface],[data-composer-surface-variant],[class*="composer"]';
-  const appRoot = footer?.closest?.('#root');
+  const appRoot = footer?.closest?.('#root') || documentNode?.getElementById?.('root');
   if (appRoot) return appRoot;
   const main = footer?.closest?.(mainSelector);
   if (main?.parentElement) return main.parentElement;
@@ -318,12 +318,15 @@ export function resolveNativeFlowPlacement(right, root, toolbar, getStyle = glob
 }
 
 export { PAGE_ACTION_SENTINEL };
-export const INJECTOR_VERSION = 103;
+export const INJECTOR_VERSION = 105;
 
 function installCodexUsageExtension(findUsageTooltipTarget, isUsageTooltipBoundaryCrossing, getUsageFreshness, formatUsageAge, formatRequestTime, calculatePopoverPlacement, selectResponsiveUsageMode, calculateResponsiveMeasurements, calculateExpandedNativeTriggerMaxWidth, stabilizeResponsiveUsageMode, findMutationObserverTarget, classifyComposerMutations, createInjectorEventController, updateElementAttribute, findComposerSurface, findSharedComposerControls, findSharedLaneControls, measureSharedUsageLane, isComposerFooterCandidate, isNativeFlowCacheValid, resolveNativeFlowPlacement, enqueuePageActionTitle, pageActionSentinel, version) {
   const VERSION = version;
   const GLOBAL = '__CODEX_CCSWITCH_USAGE__';
   const ROOT_ID = 'codex-ccswitch-usage-root';
+  const ACTIVE_PAGE_ATTRIBUTE = 'data-app-shell-active-page';
+  const COMPOSER_EDITOR_SELECTOR = '.ProseMirror[contenteditable="true"],[contenteditable="true"][role="textbox"],[contenteditable="true"][data-lexical-editor="true"],[contenteditable="true"][data-codex-composer="true"]';
+  const COMPOSER_HEALTH_CHECK_MS = 1000;
   const POPOVER_ID = 'codex-ccswitch-usage-popover';
   const POPOVER_POSITION_BURST_FRAMES = 30;
   const NATIVE_MODEL_TRIGGER_SELECTOR = '[data-codex-intelligence-trigger="true"], [data-composer-navigation-target="reasoning"]';
@@ -354,6 +357,7 @@ function installCodexUsageExtension(findUsageTooltipTarget, isUsageTooltipBounda
     if (existing.resizeSettleTimer) clearTimeout(existing.resizeSettleTimer);
     if (existing.nativeTriggerSettleTimer) clearTimeout(existing.nativeTriggerSettleTimer);
     if (existing.rootResizeSettleTimer) clearTimeout(existing.rootResizeSettleTimer);
+    if (existing.composerHealthTimer) clearInterval(existing.composerHealthTimer);
     if (existing.layoutFrame) cancelAnimationFrame(existing.layoutFrame);
     if (existing.popoverPositionFrame) cancelAnimationFrame(existing.popoverPositionFrame);
     if (existing.composerSyncFrame) cancelAnimationFrame(existing.composerSyncFrame);
@@ -381,6 +385,7 @@ function installCodexUsageExtension(findUsageTooltipTarget, isUsageTooltipBounda
     resizeObservedElements: [],
     composerVisibilityObserver: null,
     composerEditorVisibility: new Map(),
+    composerHealthTimer: 0,
     sharedControlsObserver: null,
     sharedObservedElements: [],
     sharedControlListDirty: false,
@@ -497,19 +502,18 @@ function installCodexUsageExtension(findUsageTooltipTarget, isUsageTooltipBounda
     return bestScore >= 2 ? best : null;
   }
 
+  function isComposerVisible(element) {
+    if (!element?.isConnected || element.checkVisibility?.({ visibilityProperty: true, contentVisibilityAuto: true }) === false) return false;
+    const { width, height } = element.getBoundingClientRect();
+    return width > 0 && height > 0;
+  }
+
   function findFooters() {
-    const editors = [...document.querySelectorAll([
-      '.ProseMirror[contenteditable="true"]',
-      '[contenteditable="true"].ProseMirror',
-      '[contenteditable="true"][role="textbox"]',
-      '[contenteditable="true"][data-lexical-editor="true"]',
-      '[contenteditable="true"][data-codex-composer="true"]',
-    ].join(','))];
+    const editors = document.querySelectorAll(COMPOSER_EDITOR_SELECTOR);
     const footers = [];
     const editorVisibility = new Map();
     for (const editor of editors) {
-      const editorRect = editor.getBoundingClientRect();
-      const visible = editor.isConnected && editorRect.width > 0 && editorRect.height > 0;
+      const visible = isComposerVisible(editor);
       editorVisibility.set(editor, visible);
       if (!visible) continue;
       const surface = findComposerSurface(editor);
@@ -1438,10 +1442,12 @@ function installCodexUsageExtension(findUsageTooltipTarget, isUsageTooltipBounda
     if (row.width <= 0 || row.height <= 0) return false;
     const [leading, trailing] = getSharedLaneControls(flow);
     const { inset, width } = measureSharedUsageLane(row, flow.slot.getBoundingClientRect(), leading, trailing);
-    root.toggleAttribute('data-lane-collapsed', width < 28);
+    const collapsed = width < 28;
+    const collapseChanged = root.hasAttribute('data-lane-collapsed') !== collapsed;
+    if (collapseChanged) root.toggleAttribute('data-lane-collapsed', collapsed);
     const left = `${Math.round(inset * 100) / 100}px`;
     const size = `${Math.round(width * 100) / 100}px`;
-    if (root.style.left === left && root.style.width === size) return false;
+    if (root.style.left === left && root.style.width === size) return collapseChanged;
     setStyleIfChanged(root.style, 'left', left);
     setStyleIfChanged(root.style, 'width', size);
     return true;
@@ -1678,13 +1684,15 @@ function installCodexUsageExtension(findUsageTooltipTarget, isUsageTooltipBounda
     for (const mirror of state.mirrors) layoutRoot(mirror.footer, mirror.root);
   }
 
+  function renderLayout() {
+    state.layoutFrame = 0;
+    layout();
+    positionPopover();
+  }
+
   function scheduleLayout() {
     if (state.layoutFrame) return;
-    state.layoutFrame = requestAnimationFrame(() => {
-      state.layoutFrame = 0;
-      layout();
-      positionPopover();
-    });
+    state.layoutFrame = requestAnimationFrame(renderLayout);
   }
 
   function observeRelevantMutations() {
@@ -1693,7 +1701,9 @@ function installCodexUsageExtension(findUsageTooltipTarget, isUsageTooltipBounda
     if (!target || target === state.observerTarget) return;
     state.observer.disconnect();
     state.observerTarget = target;
-    state.observer.observe(target, { childList: true, subtree: true });
+    state.observer.observe(target, {
+      childList: true, subtree: true, attributes: true, attributeFilter: [ACTIVE_PAGE_ATTRIBUTE],
+    });
   }
 
   function seedRootResizeSizes(roots) {
@@ -1832,12 +1842,8 @@ function installCodexUsageExtension(findUsageTooltipTarget, isUsageTooltipBounda
     updateElementAttribute(popover, 'aria-hidden', 'true');
   }
 
-  function mount(forceScan = false) {
-    if (forceScan) {
-      invalidateNativeFlowCaches();
-      invalidateResponsiveDirections();
-    }
-    if (!forceScan && state.footer?.isConnected && state.root?.isConnected) {
+  function mount(forceScan = false, deferLayout = true) {
+    if (!forceScan && hasVisibleComposerMount()) {
       render();
       return true;
     }
@@ -1850,20 +1856,27 @@ function installCodexUsageExtension(findUsageTooltipTarget, isUsageTooltipBounda
       resetTransientUiForMissingComposer();
       return false;
     }
-    let root = document.getElementById(ROOT_ID);
-    if (!root) root = createRoot();
+    if (forceScan) {
+      invalidateNativeFlowCaches();
+      invalidateResponsiveDirections();
+    }
+    const root = state.root || createRoot();
     placeInNativeFlow(root, parts);
     state.footer = footer;
     observeRelevantMutations();
-    render(footers);
+    render(footers, deferLayout);
     return true;
   }
 
-  function recoverComposerNow() {
-    const mounted = mount(true);
+  function recoverComposerNow(immediateLayout = false) {
+    const mounted = mount(true, !immediateLayout);
     if (mounted && state.composerSyncFrame) {
       cancelAnimationFrame(state.composerSyncFrame);
       state.composerSyncFrame = 0;
+    }
+    if (mounted && immediateLayout) {
+      if (state.layoutFrame) cancelAnimationFrame(state.layoutFrame);
+      renderLayout();
     }
     return mounted;
   }
@@ -1900,9 +1913,27 @@ function installCodexUsageExtension(findUsageTooltipTarget, isUsageTooltipBounda
     });
   }
 
-  function recoverOnActivation() {
-    if (state.footer?.isConnected && state.root?.isConnected && footerParts(state.footer)) return;
-    scheduleComposerSync();
+  function hasVisibleComposerMount() {
+    const { footer, root } = state;
+    const flow = root?.__codexUsageNativeFlow;
+    const mountPoint = flow?.slot || root;
+    return Boolean(footer?.contains(root) && flow && mountPoint.parentElement === flow.lane
+      && mountPoint.nextElementSibling === flow.before && (!flow.slot || root.parentElement === flow.slot)
+      && isComposerVisible(footer) && isComposerVisible(flow.lane));
+  }
+
+  function maintainComposer() {
+    if (document.visibilityState !== 'visible') return;
+    if (!hasVisibleComposerMount() || !state.root.__codexUsageElement) {
+      // Keep the check idle on surfaces with no visible input.
+      if ([...document.querySelectorAll(COMPOSER_EDITOR_SELECTOR)].some(isComposerVisible)) scheduleComposerSync();
+      return;
+    }
+    // Control positions can change without a resize or a footer mutation.
+    // Recheck collapsed lanes so a missed transition cannot leave the UI hidden.
+    for (const root of [state.root, ...state.mirrors.map(mirror => mirror.root)]) {
+      if (root.hasAttribute('data-lane-collapsed') && syncSharedLane(root)) scheduleLayout();
+    }
   }
 
   state.update = payload => {
@@ -1916,7 +1947,7 @@ function installCodexUsageExtension(findUsageTooltipTarget, isUsageTooltipBounda
       if (state.requestLoadingTimer) clearTimeout(state.requestLoadingTimer);
       state.requestLoadingTimer = 0;
     }
-    if (state.footer?.isConnected && state.root?.isConnected) {
+    if (hasVisibleComposerMount()) {
       render(null, balanceChanged);
       if (state.popoverOpen && !balanceChanged) positionPopover();
     } else {
@@ -1986,6 +2017,12 @@ function installCodexUsageExtension(findUsageTooltipTarget, isUsageTooltipBounda
     }
   });
   state.observer = new MutationObserver(records => {
+    // A cached chat can become visible by an attribute-only page handoff.
+    // Place and size the usage bar in the same turn as the native composer.
+    if (records.some(record => record.attributeName === ACTIVE_PAGE_ATTRIBUTE)) {
+      recoverComposerNow(true);
+      return;
+    }
     const mutationAction = classifyComposerMutations(records, state.footer, state.root);
     if (mutationAction === 'mount') recoverComposerNow();
   });
@@ -2037,14 +2074,13 @@ function installCodexUsageExtension(findUsageTooltipTarget, isUsageTooltipBounda
   window.addEventListener('resize', handleViewportChange, { passive: true, signal: state.eventController.signal });
   document.addEventListener('fullscreenchange', handleViewportChange, { signal: state.eventController.signal });
   window.visualViewport?.addEventListener?.('resize', handleViewportChange, { passive: true, signal: state.eventController.signal });
-  window.addEventListener('pageshow', recoverOnActivation, { signal: state.eventController.signal });
-  window.addEventListener('focus', recoverOnActivation, { signal: state.eventController.signal });
-  window.addEventListener('popstate', recoverOnActivation, { signal: state.eventController.signal });
-  window.addEventListener('hashchange', recoverOnActivation, { signal: state.eventController.signal });
-  window.navigation?.addEventListener?.('navigatesuccess', recoverOnActivation, { signal: state.eventController.signal });
-  document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible') recoverOnActivation();
-  }, { signal: state.eventController.signal });
+  window.addEventListener('pageshow', maintainComposer, { signal: state.eventController.signal });
+  window.addEventListener('focus', maintainComposer, { signal: state.eventController.signal });
+  window.addEventListener('popstate', maintainComposer, { signal: state.eventController.signal });
+  window.addEventListener('hashchange', maintainComposer, { signal: state.eventController.signal });
+  window.navigation?.addEventListener?.('navigatesuccess', maintainComposer, { signal: state.eventController.signal });
+  document.addEventListener('visibilitychange', maintainComposer, { signal: state.eventController.signal });
+  state.composerHealthTimer = setInterval(maintainComposer, COMPOSER_HEALTH_CHECK_MS);
   window[GLOBAL] = state;
   return mount();
 }
