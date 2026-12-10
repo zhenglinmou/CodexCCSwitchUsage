@@ -26,6 +26,23 @@ export async function acknowledgePageAction(target, acknowledgedTitle, connect =
   }
 }
 
+export async function readTargetSelection(target, globalName, connect = CdpClient.connect) {
+  const client = await connect(target.webSocketDebuggerUrl);
+  try {
+    await assertCanonicalMainDocument(client);
+    const selection = await client.evaluate(`window[${JSON.stringify(globalName)}]?.getSelection?.() || null`);
+    if (!selection || typeof selection.model !== 'string' || selection.model.length > 256
+      || /[\u0000-\u0020\u007f]/.test(selection.model)) return null;
+    return {
+      model: selection.model,
+      conversationId: typeof selection.conversationId === 'string'
+        && /^[\x21-\x7e]{1,160}$/.test(selection.conversationId) ? selection.conversationId : '',
+    };
+  } finally {
+    client.close();
+  }
+}
+
 export async function installTargetOnce(target, {
   globalName,
   injectorVersion,

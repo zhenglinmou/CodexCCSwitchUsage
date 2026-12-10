@@ -717,9 +717,9 @@ test('composer health check recovers stale mounts and collapsed lanes without la
   const document = { visibilityState: 'visible', querySelectorAll: () => { calls.push('search'); return [editor]; } };
   let laneRestored = true;
   const maintainComposer = new Function(
-    'state', 'document', 'COMPOSER_EDITOR_SELECTOR', 'scheduleComposerSync', 'scheduleLayout', 'syncSharedLane',
+    'state', 'document', 'COMPOSER_EDITOR_SELECTOR', 'scheduleComposerSync', 'scheduleLayout', 'syncSharedLane', 'syncSelection',
     `${visibility}\n${recovery}\nreturn maintainComposer;`,
-  )(state, document, 'editor', () => calls.push('mount'), () => calls.push('layout'), () => { calls.push('measure'); return laneRestored; });
+  )(state, document, 'editor', () => calls.push('mount'), () => calls.push('layout'), () => { calls.push('measure'); return laneRestored; }, () => false);
 
   maintainComposer();
   assert.deepEqual(calls.splice(0), []);

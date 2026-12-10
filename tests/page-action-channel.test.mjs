@@ -88,6 +88,18 @@ test('page action decoder rejects visible, malformed, and unsupported suffixes',
   assert.equal(decodePageActionMarker(encodePageActionMarker({ action: 'unsupported', token: 1, requestedAt: 2 })), null);
 });
 
+test('aggregation selection signals coalesce without losing refresh, request, or Hub actions', () => {
+  let title = 'Codex';
+  for (const [index, action] of ['refresh', 'requests-open', 'open-hub', 'selection-change', 'selection-change'].entries()) {
+    title = enqueuePageActionTitle(title, { action, token: index, requestedAt: 1_797_000_000_000 + index }, PAGE_ACTION_SENTINEL);
+  }
+  const actions = decodePageActionQueue(title);
+  assert.deepEqual(actions.map(item => item.action), ['refresh', 'requests-open', 'open-hub', 'selection-change']);
+  assert.equal(actions[3].token, 4);
+  assert.ok(title.length < 1_540);
+  assert.equal(stripPageActionMarker(title), 'Codex');
+});
+
 test('open-hub actions use the same bounded marker channel', () => {
   const marker = encodePageActionMarker({ action: 'open-hub', token: 3, requestedAt: 1_784_100_000_123 });
   assert.ok(marker.length < 512);

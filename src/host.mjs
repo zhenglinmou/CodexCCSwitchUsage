@@ -15,7 +15,7 @@ import { decodePageActionQueue } from './page-action-channel.mjs';
 import { isProcessAlive, ProcessExitMonitor } from './process-lifecycle.mjs';
 import { getDefaultDatabasePath } from './platform.mjs';
 import { secureAtomicWriteFileSync, secureMkdirSync, secureWriteFileSync } from './secure-files.mjs';
-import { acknowledgePageAction, installTargetOnce, settleTargetOperations } from './target-session.mjs';
+import { acknowledgePageAction, installTargetOnce, readTargetSelection, settleTargetOperations } from './target-session.mjs';
 
 const DATABASE_WATCH_DEBOUNCE_MS = 100;
 const CURRENT_PROVIDER_REFRESH_MS = 300_000;
@@ -164,6 +164,11 @@ if (cachedUsage) {
 }
 if (cachedUsage) delete cachedUsage.providerSignature;
 let lastPayload = cachedUsage || { status: 'loading', providerName: 'CCSwitch', message: '读取中…' };
+let selectedModel = '';
+let selectedConversationId = '';
+let selectedProviderId = '';
+let displaySelectionRevision = 0;
+let currentProviderRefreshRevision = 0;
 const cachedQueryAt = Date.parse(String(lastPayload.updatedAt || ''));
 let lastProviderId = lastPayload.providerId || '';
 let lastProviderSignature = cachedProviderSignature;
@@ -275,6 +280,54 @@ function providerRefreshSignature(provider) {
   return hubService.getProviderConfigurationFingerprint(provider);
 }
 
+function getDisplayProvider() {
+  return repository.getForModel(selectedModel);
+}
+
+function displayPayload() {
+  const aggregationEnabled = Boolean(repository.getAggregation());
+  const provider = getDisplayProvider();
+  const matches = provider && lastPayload.providerId === provider.id;
+  return {
+    ...(matches || !aggregationEnabled ? lastPayload : {
+      status: provider ? 'loading' : 'error',
+      providerId: provider?.id || '',
+      providerName: provider?.name || '聚合模式',
+      message: provider ? '读取中…' : selectedModel ? '当前模型未匹配到聚合供应商' : '正在识别当前对话供应商…',
+      recentRequests: [],
+    }),
+    aggregationEnabled,
+    selectionModel: aggregationEnabled ? selectedModel : '',
+  };
+}
+
+function acceptSelection(selection) {
+  const model = selection?.model || '';
+  const conversationId = selection?.conversationId || '';
+  const provider = repository.getForModel(model);
+  const providerId = provider?.id || '';
+  if (model === selectedModel && conversationId === selectedConversationId && providerId === selectedProviderId) return false;
+  const providerChanged = providerId !== selectedProviderId;
+  selectedModel = model;
+  selectedConversationId = conversationId;
+  selectedProviderId = providerId;
+  if (providerChanged) {
+    displaySelectionRevision += 1;
+    cancelRecentRequestsRefresh();
+    updateRecentRequestsState(null, []);
+    if (lastPayload.providerId !== providerId) {
+      lastPayload = {
+        status: provider ? 'loading' : 'error', providerId, providerName: provider?.name || '聚合模式',
+        message: provider ? '读取中…' : '当前模型未匹配到聚合供应商',
+      };
+    }
+  }
+  if (providerChanged || !currentProviderQueryActive) requestCurrentProviderRefresh(false, true);
+  if (recentRequestInterest.active()) requestRecentRequestsRefresh();
+  requestTargetSync({ audit: true });
+  return true;
+}
+
 function payloadWithRecentRequests(payload) {
   const providerId = String(payload?.providerId || '');
   const matches = Boolean(providerId && providerId === recentRequestProviderId);
@@ -371,7 +424,7 @@ function updateRecentRequestsState(provider, items, options = {}) {
 
 function syncRecentRequests(providerOverride = undefined, options = {}) {
   try {
-    const provider = providerOverride === undefined ? repository.getCurrent() : providerOverride;
+    const provider = providerOverride === undefined ? getDisplayProvider() : providerOverride;
     const providerId = String(provider?.id || '');
     if (
       options.force !== true
@@ -429,8 +482,9 @@ function scheduleRemoteRecentRequestsRefresh() {
 
 async function refreshRecentRequests() {
   let provider;
+  const selectionRevision = displaySelectionRevision;
   try {
-    provider = repository.getCurrent();
+    provider = getDisplayProvider();
   } catch (error) {
     const payloadProvider = lastPayload?.providerId ? {
       id: lastPayload.providerId,
@@ -470,8 +524,9 @@ async function refreshRecentRequests() {
     const syncResult = syncHubProviders();
     if (!syncResult.succeeded) throw syncResult.error;
     const result = await hubService.queryRequestUsage(provider.id, { limit: RECENT_REQUEST_LIMIT, signal: controller.signal });
-    const currentProvider = repository.getCurrent();
-    if (!currentProvider || String(currentProvider.id) !== String(provider.id)) return;
+    const currentProvider = getDisplayProvider();
+    if (selectionRevision !== displaySelectionRevision || controller.signal.aborted
+      || !currentProvider || String(currentProvider.id) !== String(provider.id)) return;
     if (provider.followsCodexLogin && (
       !currentProvider.followsCodexLogin
       || currentProvider.isProxyRoute !== provider.isProxyRoute
@@ -485,7 +540,7 @@ async function refreshRecentRequests() {
       message: String(result?.message || ''),
     });
   } catch (error) {
-    if (controller.signal.aborted) return;
+    if (controller.signal.aborted || selectionRevision !== displaySelectionRevision) return;
     if (provider.followsCodexLogin) {
       updateRecentRequestsState(provider, [], {
         source: 'openai_codex_session',
@@ -516,7 +571,7 @@ async function refreshRecentRequests() {
     }
   } finally {
     if (recentRequestsRefreshController === controller) recentRequestsRefreshController = null;
-    if (String(provider.id) === recentRequestProviderId && recentRequestsLoading) {
+    if (selectionRevision === displaySelectionRevision && String(provider.id) === recentRequestProviderId && recentRequestsLoading) {
       updateRecentRequestsState(provider, recentRequests, {
         source: recentRequestsSource,
         preciseCost: recentRequestsPreciseCost,
@@ -573,8 +628,9 @@ function scheduleCurrentProviderRefresh(delayMs) {
 
 async function refreshCurrentProvider(force = false) {
   let provider;
+  const selectionRevision = displaySelectionRevision;
   try {
-    provider = repository.getCurrent();
+    provider = getDisplayProvider();
   } catch (error) {
     lastPayload = { status: 'error', providerName: 'CCSwitch', message: safeMessage(error) };
     writeStatus({ error: lastPayload.message });
@@ -586,7 +642,8 @@ async function refreshCurrentProvider(force = false) {
     if (recentRequestInterest.active()) syncRecentRequests(null);
     lastProviderId = '';
     lastProviderSignature = '';
-    lastPayload = payloadWithRecentRequests({ status: 'error', providerName: 'CCSwitch', message: '没有找到当前 Codex 供应商' });
+    lastPayload = payloadWithRecentRequests({ status: 'error', providerName: 'CCSwitch', message: repository.getAggregation()
+      ? '当前模型未匹配到聚合供应商' : '没有找到当前 Codex 供应商' });
     writeStatus({ error: lastPayload.message });
     scheduleCurrentProviderRefresh(60_000);
     return true;
@@ -600,7 +657,8 @@ async function refreshCurrentProvider(force = false) {
   const intervalMs = currentProviderRefreshIntervalMs(provider, CURRENT_PROVIDER_REFRESH_MS);
   const elapsedMs = Date.now() - lastQueryAt;
   const due = elapsedMs >= intervalMs;
-  if (!force && !providerChanged && !providerConfigurationChanged && !due) {
+  if (!force && !providerChanged && !providerConfigurationChanged && !due
+    && lastPayload.status === 'ok' && lastPayload.providerId === provider.id) {
     scheduleCurrentProviderRefresh(intervalMs - elapsedMs);
     return false;
   }
@@ -618,6 +676,9 @@ async function refreshCurrentProvider(force = false) {
     lastProviderId = provider.id;
     lastProviderSignature = providerSignature;
     const item = await hubService.refreshProvider(provider.id);
+    const currentProvider = getDisplayProvider();
+    if (selectionRevision !== displaySelectionRevision || currentProvider?.id !== provider.id
+      || providerRefreshSignature(currentProvider) !== providerSignature) return false;
     if (!item) throw new Error('当前供应商在额度刷新期间已变更');
     lastPayload = payloadWithRecentRequests(hubItemToUsagePayload(provider, item));
     if (lastPayload.status === 'ok') writeUsageCache(lastPayload, providerSignature);
@@ -627,6 +688,7 @@ async function refreshCurrentProvider(force = false) {
     scheduleCurrentProviderRefresh(intervalMs);
     return true;
   } catch (error) {
+    if (selectionRevision !== displaySelectionRevision || getDisplayProvider()?.id !== provider.id) return false;
     lastQueryAt = Date.now();
     const message = safeMessage(error);
     if (lastPayload.status === 'ok' && lastPayload.providerId === provider.id) {
@@ -648,9 +710,11 @@ function requestCurrentProviderRefresh(force = false, inject = false) {
   currentProviderRefreshPending = true;
   currentProviderRefreshForcePending ||= force;
   currentProviderRefreshInjectPending ||= inject;
-  if (currentProviderRefreshPromise) return currentProviderRefreshPromise;
-  currentProviderRefreshPromise = (async () => {
-    while (currentProviderRefreshPending && !stopped) {
+  if (currentProviderRefreshPromise && currentProviderRefreshRevision === displaySelectionRevision) return currentProviderRefreshPromise;
+  const selectionRevision = displaySelectionRevision;
+  currentProviderRefreshRevision = selectionRevision;
+  const promise = (async () => {
+    while (currentProviderRefreshPending && !stopped && selectionRevision === displaySelectionRevision) {
       const currentForce = currentProviderRefreshForcePending;
       const currentInject = currentProviderRefreshInjectPending;
       currentProviderRefreshPending = false;
@@ -659,17 +723,19 @@ function requestCurrentProviderRefresh(force = false, inject = false) {
       try {
         currentProviderQueryActive = true;
         const changed = await refreshCurrentProvider(currentForce).finally(() => {
-          currentProviderQueryActive = false;
+          if (selectionRevision === displaySelectionRevision) currentProviderQueryActive = false;
         });
+        if (selectionRevision !== displaySelectionRevision) return;
         if (currentInject && changed) {
           if (currentProviderRefreshPending) currentProviderRefreshInjectPending = true;
           else await requestTargetSync({ audit: true });
         }
       } catch (error) {
-        writeStatus({ error: safeMessage(error) });
+        if (selectionRevision === displaySelectionRevision) writeStatus({ error: safeMessage(error) });
       }
     }
-  })().finally(() => { currentProviderRefreshPromise = null; });
+  })().finally(() => { if (currentProviderRefreshPromise === promise) currentProviderRefreshPromise = null; });
+  currentProviderRefreshPromise = promise;
   return currentProviderRefreshPromise;
 }
 
@@ -753,6 +819,16 @@ async function syncTargets({ audit = true } = {}) {
     let refreshRequested = false;
     let recentRequestsRequested = false;
     let actionAccepted = false;
+    // Read committed selection before dispatching a queued refresh/open action.
+    // Only a signal travels in the title; provider identifiers stay out of it.
+    for (let index = 0; index < markedActions.length; index += 1) {
+      if (acknowledgements[index]?.status !== 'fulfilled' || acknowledgements[index].value !== true) continue;
+      const item = markedActions[index];
+      if (repository.getAggregation() || item.actions.some(action => action.action === 'selection-change')) {
+        const selection = await readTargetSelection(item.target, UPDATE_GLOBAL);
+        refreshRequested = acceptSelection(selection) || refreshRequested;
+      }
+    }
     markedActions.forEach((item, index) => {
       if (acknowledgements[index]?.status !== 'fulfilled' || acknowledgements[index].value !== true) return;
       for (const action of item.actions) {
@@ -783,14 +859,14 @@ async function syncTargets({ audit = true } = {}) {
     };
   }
 
-  if (currentProviderQueryActive) return { installed: false, deferred: audit || targetIdentityChanged };
+  if (currentProviderQueryActive && !repository.getAggregation()) return { installed: false, deferred: audit || targetIdentityChanged };
 
   const installTargets = targets.map(target => ({ target }));
   const results = await settleTargetOperations(installTargets, ({ target }) => installTargetOnce(target, {
     globalName: UPDATE_GLOBAL,
     injectorVersion: INJECTOR_VERSION,
     injectorScript,
-    payload: lastPayload,
+    payload: displayPayload(),
   }));
   const failures = results.filter(result => result.status === 'rejected');
   mountedPages = results.length - failures.length;
@@ -800,6 +876,10 @@ async function syncTargets({ audit = true } = {}) {
       .map(item => item.target.id),
   );
   lastInjectorAuditAt = Date.now();
+  for (let index = 0; index < installTargets.length; index += 1) {
+    if (results[index]?.status !== 'fulfilled' || (!results[index].value.injected && selectedModel)) continue;
+    acceptSelection(await readTargetSelection(installTargets[index].target, UPDATE_GLOBAL));
+  }
   if (failures.length) {
     targetInstallBackoff.fail(targetSignature);
     targetAuditPending = true;
@@ -883,6 +963,7 @@ function startDatabaseWatcher() {
       }
       databaseChangeToken = nextDatabaseChangeToken;
       lastDatabaseAuditAt = Date.now();
+      acceptSelection({ model: selectedModel, conversationId: selectedConversationId });
       const recentRequestsChanged = recentRequestInterest.active() ? syncRecentRequests() : false;
       if (shouldRefreshRemoteRecentRequests()) scheduleRemoteRecentRequestsRefresh();
       if (syncResult.changed) requestCurrentProviderRefresh(false, true);
@@ -972,6 +1053,7 @@ async function loop() {
         if (syncResult.succeeded) {
           databaseChangeToken = currentDatabaseChangeToken;
           lastDatabaseAuditAt = now;
+          acceptSelection({ model: selectedModel, conversationId: selectedConversationId });
           providersChanged = syncResult.changed;
           recentRequestsChanged = recentRequestInterest.active() ? syncRecentRequests() : false;
           if (shouldRefreshRemoteRecentRequests()) scheduleRemoteRecentRequestsRefresh();

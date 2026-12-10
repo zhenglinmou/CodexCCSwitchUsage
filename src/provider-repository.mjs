@@ -142,6 +142,21 @@ function readDeviceProviderId(filename) {
   return validProviderId(readBoundedJson(filename, MAX_SETTINGS_BYTES)?.currentProviderCodex);
 }
 
+function readAggregationRoutes(filename) {
+  const state = readBoundedJson(filename, MAX_LIVE_STATE_BYTES);
+  const codex = state?.apps?.codex;
+  if (state?.version !== 1 || codex?.mode !== 'proxy' || codex.attached !== true
+    || codex.stack?.enabled !== true) return null;
+  const members = new Set((Array.isArray(codex.stack.members) ? codex.stack.members : [])
+    .slice(0, MAX_CODEX_PROVIDERS).map(validProviderId).filter(Boolean));
+  const keys = codex.stack.keys;
+  const routes = Object.entries(keys && typeof keys === 'object' && !Array.isArray(keys) ? keys : {})
+    .slice(0, MAX_CODEX_PROVIDERS)
+    .filter(([key, id]) => /^[a-z0-9][a-z0-9_-]{0,79}$/.test(key) && members.has(validProviderId(id)));
+  // Retain only routing identifiers. In particular, never cache the proxy contract.
+  return { routes: new Map(routes) };
+}
+
 function samePath(left, right) {
   const normalize = value => {
     const absolute = path.resolve(value);
@@ -278,6 +293,7 @@ export class ProviderRepository {
     this.credentialAppTypesStatement = null;
     this.currentCache = null;
     this.liveStateCache = null;
+    this.aggregationCache = null;
     this.deviceSelectionCache = null;
     this.byNameCache = new Map();
     this.byIdCache = new Map();
@@ -323,6 +339,32 @@ export class ProviderRepository {
     const value = parseProviderRow(row, authSnapshot);
     this.byNameCache.set(name, { signature, authSnapshot, value });
     return value;
+  }
+
+  getAggregation() {
+    const changeToken = fileChangeIdentity(this.liveStatePath, this.statSync);
+    if (this.aggregationCache?.changeToken === changeToken) return this.aggregationCache.value;
+    try {
+      const value = changeToken === 'missing' ? null : readAggregationRoutes(this.liveStatePath);
+      this.aggregationCache = { changeToken, value };
+      return value;
+    } catch {
+      this.aggregationCache = null;
+      return null;
+    }
+  }
+
+  getForModel(model) {
+    const aggregation = this.getAggregation();
+    if (!aggregation) return this.getCurrent();
+    const value = typeof model === 'string' ? model : '';
+    if (!value || value.length > 256 || /[\u0000-\u0020\u007f]/.test(value)) return null;
+    // Unprefixed models use the proxy's ordinary default route. Unknown explicit
+    // aggregation routes must never borrow that route's balance or credentials.
+    if (!value.startsWith('ccs-')) return this.getCurrent();
+    const match = /^ccs-([a-z0-9][a-z0-9_-]{0,79})\/[^/]+$/.exec(value);
+    const id = match && aggregation.routes.get(match[1]);
+    return id ? this.getById(id) : null;
   }
 
   getById(id) {
@@ -520,6 +562,7 @@ export class ProviderRepository {
     this.credentialAppTypesStatement = null;
     this.currentCache = null;
     this.liveStateCache = null;
+    this.aggregationCache = null;
     this.deviceSelectionCache = null;
     this.codexAuthSnapshot = null;
     this.byNameCache.clear();

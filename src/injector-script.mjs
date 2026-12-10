@@ -318,9 +318,36 @@ export function resolveNativeFlowPlacement(right, root, toolbar, getStyle = glob
 }
 
 export { PAGE_ACTION_SENTINEL };
-export const INJECTOR_VERSION = 105;
+// Read only the committed model-picker props. Labels omit aggregation prefixes
+// and can be identical across suppliers; no message or editor content is read.
+export function readComposerModelSelection(footer) {
+  const trigger = footer?.querySelector?.('[data-codex-intelligence-trigger="true"], [data-composer-navigation-target="reasoning"]');
+  if (!trigger) return { model: '', conversationId: '' };
+  const valid = (value, maximum) => typeof value === 'string' && value.length <= maximum
+    && !/[\u0000-\u0020\u007f]/.test(value) ? value : '';
+  let model = valid(trigger.getAttribute?.('data-selected-model'), 256)
+    || valid(trigger.getAttribute?.('data-model-slug'), 256);
+  let conversationId = '';
+  const fiberKey = Object.keys(trigger).find(key => key.startsWith('__reactFiber$'));
+  let fiber = fiberKey ? trigger[fiberKey] : null;
+  let root = fiber;
+  for (let index = 0; root?.return && index < 256; index += 1) root = root.return;
+  if (root?.stateNode?.current && root.stateNode.current === root.alternate && fiber?.alternate) fiber = fiber.alternate;
+  for (let index = 0; fiber && index < 96; index += 1, fiber = fiber.return) {
+    const props = fiber.memoizedProps;
+    if (!props || typeof props !== 'object') continue;
+    if (!model && Array.isArray(props.models) && typeof props.onSelectModel === 'function') {
+      model = valid(props.model, 256);
+    }
+    if (!conversationId) conversationId = valid(props.conversationId, 160);
+    if (model && conversationId) break;
+  }
+  return { model, conversationId };
+}
 
-function installCodexUsageExtension(findUsageTooltipTarget, isUsageTooltipBoundaryCrossing, getUsageFreshness, formatUsageAge, formatRequestTime, calculatePopoverPlacement, selectResponsiveUsageMode, calculateResponsiveMeasurements, calculateExpandedNativeTriggerMaxWidth, stabilizeResponsiveUsageMode, findMutationObserverTarget, classifyComposerMutations, createInjectorEventController, updateElementAttribute, findComposerSurface, findSharedComposerControls, findSharedLaneControls, measureSharedUsageLane, isComposerFooterCandidate, isNativeFlowCacheValid, resolveNativeFlowPlacement, enqueuePageActionTitle, pageActionSentinel, version) {
+export const INJECTOR_VERSION = 107;
+
+function installCodexUsageExtension(findUsageTooltipTarget, isUsageTooltipBoundaryCrossing, getUsageFreshness, formatUsageAge, formatRequestTime, calculatePopoverPlacement, selectResponsiveUsageMode, calculateResponsiveMeasurements, calculateExpandedNativeTriggerMaxWidth, stabilizeResponsiveUsageMode, findMutationObserverTarget, classifyComposerMutations, createInjectorEventController, updateElementAttribute, findComposerSurface, findSharedComposerControls, findSharedLaneControls, measureSharedUsageLane, isComposerFooterCandidate, isNativeFlowCacheValid, resolveNativeFlowPlacement, readComposerModelSelection, enqueuePageActionTitle, pageActionSentinel, version) {
   const VERSION = version;
   const GLOBAL = '__CODEX_CCSWITCH_USAGE__';
   const ROOT_ID = 'codex-ccswitch-usage-root';
@@ -345,6 +372,7 @@ function installCodexUsageExtension(findUsageTooltipTarget, isUsageTooltipBounda
     existing.resizeObserver?.disconnect();
     existing.composerVisibilityObserver?.disconnect();
     existing.sharedControlsObserver?.disconnect();
+    existing.selectionObserver?.disconnect();
     for (const mirror of existing.mirrors || []) {
       removeUsageRoot(mirror.root);
     }
@@ -420,6 +448,9 @@ function installCodexUsageExtension(findUsageTooltipTarget, isUsageTooltipBounda
     nativeTriggerSettleTimer: 0,
     popoverPositionFrame: 0,
     rootResizeSizes: new WeakMap(),
+    selection: null,
+    selectionObserver: null,
+    selectionTrigger: null,
   };
 
   const numberFormatter = new Intl.NumberFormat(undefined, {
@@ -757,7 +788,6 @@ function installCodexUsageExtension(findUsageTooltipTarget, isUsageTooltipBounda
     ];
     if (Number(item.cacheReadTokens) > 0) values.push(`缓存 ${formatTokenCount(item.cacheReadTokens)}`);
     if (Number(item.cacheCreationTokens) > 0) values.push(`写缓存 ${formatTokenCount(item.cacheCreationTokens)}`);
-    if (item.requestModel && item.model && item.requestModel !== item.model) values.push(`请求 ${item.requestModel}`);
     return values;
   }
 
@@ -904,6 +934,37 @@ function installCodexUsageExtension(findUsageTooltipTarget, isUsageTooltipBounda
       token: state.actionToken,
       requestedAt: Date.now(),
     }, pageActionSentinel);
+  }
+
+  function syncSelection() {
+    const trigger = state.footer?.querySelector(NATIVE_MODEL_TRIGGER_SELECTOR);
+    if (trigger !== state.selectionTrigger) {
+      state.selectionObserver?.disconnect();
+      state.selectionTrigger = trigger;
+      if (trigger) {
+        state.selectionObserver ||= new MutationObserver(() => {
+          if (syncSelection()) render();
+        });
+        state.selectionObserver.observe(trigger, {
+          childList: true, characterData: true, subtree: true, attributes: true,
+          attributeFilter: ['data-selected-model', 'data-model-slug'],
+        });
+      }
+    }
+    const selection = readComposerModelSelection(state.footer);
+    if (selection.model === state.selection?.model
+      && selection.conversationId === state.selection?.conversationId) return false;
+    state.selection = selection;
+    if (state.payload?.aggregationEnabled !== false) publishPageAction('selection-change');
+    if (state.payload?.aggregationEnabled && state.payload.selectionModel !== selection.model) {
+      state.payload = {
+        status: 'loading', providerName: '聚合模式', message: '切换供应商…',
+        aggregationEnabled: true, selectionModel: selection.model, recentRequests: [],
+      };
+      state.requestLoading = false;
+      return true;
+    }
+    return false;
   }
 
   function focusPopover() {
@@ -1219,9 +1280,6 @@ function installCodexUsageExtension(findUsageTooltipTarget, isUsageTooltipBounda
       const model = document.createElement('span');
       model.className = 'request-model';
       model.textContent = item.model || item.requestModel || '未知模型';
-      if (item.requestModel && item.model && item.requestModel !== item.model) {
-        model.title = `请求 ${item.requestModel}，实际 ${item.model}`;
-      }
       const timing = document.createElement('span');
       timing.className = 'request-timing';
       const totalTime = formatRequestTime(item.latencyMs);
@@ -1863,6 +1921,7 @@ function installCodexUsageExtension(findUsageTooltipTarget, isUsageTooltipBounda
     const root = state.root || createRoot();
     placeInNativeFlow(root, parts);
     state.footer = footer;
+    syncSelection();
     observeRelevantMutations();
     render(footers, deferLayout);
     return true;
@@ -1929,6 +1988,9 @@ function installCodexUsageExtension(findUsageTooltipTarget, isUsageTooltipBounda
       if ([...document.querySelectorAll(COMPOSER_EDITOR_SELECTOR)].some(isComposerVisible)) scheduleComposerSync();
       return;
     }
+    // The complete model can change while its short label stays identical.
+    // Reuse the existing health tick; this reads props without any geometry.
+    if (syncSelection()) render();
     // Control positions can change without a resize or a footer mutation.
     // Recheck collapsed lanes so a missed transition cannot leave the UI hidden.
     for (const root of [state.root, ...state.mirrors.map(mirror => mirror.root)]) {
@@ -1937,6 +1999,11 @@ function installCodexUsageExtension(findUsageTooltipTarget, isUsageTooltipBounda
   }
 
   state.update = payload => {
+    syncSelection();
+    if (payload?.aggregationEnabled && payload.selectionModel !== state.selection?.model) {
+      publishPageAction('selection-change');
+      return true;
+    }
     const balanceChanged = balancePayloadSignature(state.payload) !== balancePayloadSignature(payload);
     state.payload = payload;
     state.loading = false;
@@ -1956,6 +2023,7 @@ function installCodexUsageExtension(findUsageTooltipTarget, isUsageTooltipBounda
     return true;
   };
   state.mount = mount;
+  state.getSelection = () => { syncSelection(); return state.selection; };
   state.getRefreshToken = () => state.refreshToken;
   state.getRefreshRequest = () => ({ token: state.refreshToken, requestedAt: state.refreshRequestedAt });
   state.setPopoverOpen = open => {
@@ -2086,7 +2154,7 @@ function installCodexUsageExtension(findUsageTooltipTarget, isUsageTooltipBounda
 }
 
 export function buildInjectorScript() {
-  return `(${installCodexUsageExtension.toString()})(${findUsageTooltipTarget.toString()},${isUsageTooltipBoundaryCrossing.toString()},${getUsageFreshness.toString()},${formatUsageAge.toString()},${formatRequestTime.toString()},${calculatePopoverPlacement.toString()},${selectResponsiveUsageMode.toString()},${calculateResponsiveMeasurements.toString()},${calculateExpandedNativeTriggerMaxWidth.toString()},${stabilizeResponsiveUsageMode.toString()},${findMutationObserverTarget.toString()},${classifyComposerMutations.toString()},${createInjectorEventController.toString()},${updateElementAttribute.toString()},${findComposerSurface.toString()},${findSharedComposerControls.toString()},${findSharedLaneControls.toString()},${measureSharedUsageLane.toString()},${isComposerFooterCandidate.toString()},${isNativeFlowCacheValid.toString()},${resolveNativeFlowPlacement.toString()},${enqueuePageActionTitle.toString()},${JSON.stringify(PAGE_ACTION_SENTINEL)},${INJECTOR_VERSION})`;
+  return `(${installCodexUsageExtension.toString()})(${findUsageTooltipTarget.toString()},${isUsageTooltipBoundaryCrossing.toString()},${getUsageFreshness.toString()},${formatUsageAge.toString()},${formatRequestTime.toString()},${calculatePopoverPlacement.toString()},${selectResponsiveUsageMode.toString()},${calculateResponsiveMeasurements.toString()},${calculateExpandedNativeTriggerMaxWidth.toString()},${stabilizeResponsiveUsageMode.toString()},${findMutationObserverTarget.toString()},${classifyComposerMutations.toString()},${createInjectorEventController.toString()},${updateElementAttribute.toString()},${findComposerSurface.toString()},${findSharedComposerControls.toString()},${findSharedLaneControls.toString()},${measureSharedUsageLane.toString()},${isComposerFooterCandidate.toString()},${isNativeFlowCacheValid.toString()},${resolveNativeFlowPlacement.toString()},${readComposerModelSelection.toString()},${enqueuePageActionTitle.toString()},${JSON.stringify(PAGE_ACTION_SENTINEL)},${INJECTOR_VERSION})`;
 }
 
 export const UPDATE_GLOBAL = '__CODEX_CCSWITCH_USAGE__';

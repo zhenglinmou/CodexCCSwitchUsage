@@ -41,6 +41,44 @@ function proxyLiveState(id, overrides = {}) {
   return { version: 1, apps: { codex: { mode: 'proxy', attached: true, proxy_route: id, ...overrides } } };
 }
 
+test('aggregation resolves the selected model prefix against enabled Codex members, without changing the global route', t => {
+  const { repository, writeState } = liveStateRepository(t);
+  writeState(proxyLiveState('tyz', {
+    contract: { key: 'private-contract' },
+    stack: { enabled: true, members: ['tyz', 'zlm', 'claude-only'], keys: {
+      tyz: 'tyz', 'tyz-2': 'zlm', zlm: 'zlm', removed: 'not-member', claude: 'claude-only',
+    } },
+  }));
+  assert.equal(repository.getForModel('ccs-zlm/gpt-6.1-sol').id, 'zlm');
+  assert.equal(repository.getForModel('ccs-tyz/gpt-6.1-sol').id, 'tyz');
+  assert.equal(repository.getForModel('ccs-tyz-2/gpt-6.1-sol').id, 'zlm');
+  assert.equal(repository.getCurrent().id, 'tyz');
+  assert.equal(repository.getAll().find(provider => provider.isCurrent).id, 'tyz');
+  for (const model of ['', 'ccs-unknown/gpt-6.1-sol', 'ccs-removed/gpt-6.1-sol',
+    'ccs-claude/gpt-6.1-sol', 'ccs-zlm/', 'ccs-zlm/model/extra', 'ccs-zlm/model\n']) {
+    assert.equal(repository.getForModel(model), null, model);
+  }
+  assert.equal(repository.getForModel('gpt-6.1-sol').id, 'tyz');
+  assert.doesNotMatch(JSON.stringify(repository.aggregationCache), /private-contract/);
+  const aggregation = repository.getAggregation();
+  assert.equal(repository.getAggregation(), aggregation);
+  writeState(proxyLiveState('tyz', { stack: { enabled: true, members: ['tyz'], keys: { zlm: 'tyz' } } }));
+  assert.equal(repository.getForModel('ccs-zlm/gpt-6.1-sol').id, 'tyz', 'route changes invalidate the cache');
+});
+
+test('direct mode, disabled aggregation, and detached proxy retain ordinary provider selection', t => {
+  const { repository, writeState } = liveStateRepository(t);
+  for (const overrides of [
+    { mode: 'direct' }, { attached: false }, { stack: { enabled: false } }, {},
+  ]) {
+    writeState(proxyLiveState('tyz', overrides));
+    assert.equal(repository.getAggregation(), null);
+    assert.equal(repository.getForModel('ccs-zlm/gpt-6.1-sol').id, 'tyz');
+  }
+  writeState(proxyLiveState('tyz', { stack: { enabled: true, members: 'bad', keys: { zlm: 'zlm' } } }));
+  assert.equal(repository.getForModel('ccs-zlm/gpt-6.1-sol'), null);
+});
+
 test('the active unbound official route reads the live Codex login without asking a browser', async t => {
   const { repository, database, writeState } = liveStateRepository(t);
   const stored = { tokens: { account_id: 'stale-account', access_token: 'stale-token' } };

@@ -1,10 +1,10 @@
 export const PAGE_ACTION_SENTINEL = '\u2063\u2063';
 const ZERO = '\u200b';
 const ONE = '\u200c';
-const ACTIONS = new Set(['refresh', 'refresh-requests', 'requests-open', 'requests-close', 'open-hub']);
-const ACTION_SLOT_COUNT = 3;
+const ACTIONS = new Set(['refresh', 'refresh-requests', 'requests-open', 'requests-close', 'open-hub', 'selection-change']);
+const ACTION_SLOT_COUNT = 4;
 const QUEUE_PREFIX = 'q1;';
-const MAX_MARKER_LENGTH = 1_024;
+const MAX_MARKER_LENGTH = 1_536;
 
 function bytesToInvisible(value) {
   let result = '';
@@ -99,7 +99,7 @@ export function enqueuePageActionTitle(title, value, sentinel) {
     const action = String(candidate?.action || '');
     const token = Number(candidate?.token);
     const requestedAt = Number(candidate?.requestedAt);
-    if (!['refresh', 'refresh-requests', 'requests-open', 'requests-close', 'open-hub'].includes(action) || !Number.isSafeInteger(token) || token < 0 || !Number.isFinite(requestedAt) || requestedAt <= 0) return null;
+    if (!['refresh', 'refresh-requests', 'requests-open', 'requests-close', 'open-hub', 'selection-change'].includes(action) || !Number.isSafeInteger(token) || token < 0 || !Number.isFinite(requestedAt) || requestedAt <= 0) return null;
     return { action, token, requestedAt };
   };
   const slot = action => ['refresh-requests', 'requests-open', 'requests-close'].includes(action) ? 'requests' : action;
@@ -111,7 +111,7 @@ export function enqueuePageActionTitle(title, value, sentinel) {
   const actions = [];
   if (markerIndex >= 0) {
     const invisible = currentTitle.slice(markerIndex + markerSentinel.length);
-    if (invisible && invisible.length <= 1_024 && invisible.length % 8 === 0) {
+    if (invisible && invisible.length <= 1_536 && invisible.length % 8 === 0) {
       let decoded = '';
       let valid = true;
       for (let index = 0; index < invisible.length; index += 8) {
@@ -129,7 +129,7 @@ export function enqueuePageActionTitle(title, value, sentinel) {
       }
       if (valid) {
         const entries = decoded.startsWith('q1;') ? decoded.slice(3).split(';') : [decoded];
-        for (const entry of entries.slice(0, 3)) {
+        for (const entry of entries.slice(0, 4)) {
           const [action, token, requestedAt, extra] = entry.split('|');
           const existing = extra === undefined ? normalize({ action, token: Number(token), requestedAt: Number(requestedAt) }) : null;
           if (existing && !actions.some(item => slot(item.action) === slot(existing.action))) actions.push(existing);
@@ -146,5 +146,5 @@ export function enqueuePageActionTitle(title, value, sentinel) {
   for (let index = 0; index < payload.length; index += 1) {
     marker += payload.charCodeAt(index).toString(2).padStart(8, '0').replaceAll('0', '\u200b').replaceAll('1', '\u200c');
   }
-  return `${baseTitle}${markerSentinel}${marker}`;
+  return marker.length <= 1_536 ? `${baseTitle}${markerSentinel}${marker}` : currentTitle;
 }

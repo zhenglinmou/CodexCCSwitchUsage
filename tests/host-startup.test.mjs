@@ -89,7 +89,7 @@ test('queued current-provider refreshes inject only the final coalesced result',
   assert.match(refresh, /if \(currentProviderRefreshPending\)[\s\S]*currentProviderRefreshInjectPending = true/);
   assert.match(refresh, /else await requestTargetSync\(\{ audit: true \}\)/);
   assert.match(refresh, /currentProviderQueryActive = true[\s\S]*currentProviderQueryActive = false/);
-  assert.match(source, /if \(currentProviderQueryActive\) return \{ installed: false, deferred: audit \|\| targetIdentityChanged \}/);
+  assert.match(source, /if \(currentProviderQueryActive && !repository\.getAggregation\(\)\) return \{ installed: false, deferred: audit \|\| targetIdentityChanged \}/);
 });
 
 test('an injector audit deferred by Browse remains pending until a safe target snapshot', () => {
