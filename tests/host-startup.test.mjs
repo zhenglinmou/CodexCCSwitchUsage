@@ -14,12 +14,12 @@ test('host starts Balance Hub before its first one-shot main-page injection', ()
 
   assert.ok(hubStart >= 0, 'Balance Hub must start first');
   assert.ok(targetSync > hubStart, 'initial one-shot injection must run after Hub startup');
-  assert.ok(loop.indexOf('requestCurrentProviderRefresh(false, true)') > targetSync, 'current CCSwitch provider may start its configured timer after injection');
+  assert.ok(loop.indexOf('scheduleCurrentProviderRefresh()') > targetSync, 'provider scheduling must follow injection');
 });
 
 test('v3 current-provider quota is sourced only from Balance Hub', () => {
   const source = hostSource();
-  const refresh = source.slice(source.indexOf('async function refreshCurrentProvider('), source.indexOf('async function syncTargets('));
+  const refresh = source.slice(source.indexOf('function requestCurrentProviderRefresh('), source.indexOf('async function syncTargets('));
 
   assert.match(refresh, /hubService\.refreshProvider\(provider\.id\)/);
   assert.match(refresh, /hubItemToUsagePayload\(provider, item\)/);
@@ -62,7 +62,7 @@ test('target synchronization uses only HTTP snapshots and one-shot primary-page 
 
   assert.match(sync, /const allTargets = await listCdpTargets\(args\.port\)/);
   assert.match(sync, /allTargets\.filter\(target => isCodexTargetCandidate\(target\) && target\.webSocketDebuggerUrl\)/);
-  assert.match(sync, /await settleTargetOperations\(installTargets,/);
+  assert.match(sync, /await settleTargetOperations\(targets,/);
   assert.match(sync, /installTargetOnce\(/);
   assert.match(sync, /const targetIdentityChanged =/);
   assert.equal((sync.match(/listCdpTargets\(args\.port\)/g) || []).length, 1, 'an accepted action must not force a redundant target snapshot');
@@ -74,22 +74,22 @@ test('page actions are consumed from target titles without Runtime bindings', ()
   const sync = source.slice(source.indexOf('async function syncTargets('), source.indexOf('function requestTargetSync('));
 
   assert.match(source, /decodePageActionQueue\(target\.title\)/);
-  assert.match(sync, /acknowledgePageAction\(target, target\.title\)/);
-  assert.match(sync, /action\.action === 'refresh'[\s\S]*requestCurrentProviderRefresh\(true, true\)/);
+  assert.match(sync, /acknowledgePageAction\(target, target\.title, UPDATE_GLOBAL\)/);
+  assert.match(sync, /action\.action === 'refresh' && snapshot\) refreshPageBalances/);
   assert.match(sync, /action\.action === 'open-hub'[\s\S]*openHubFromAction\(\)/);
-  assert.doesNotMatch(sync, /await refreshCurrentProvider\(true\)/);
-  assert.ok(sync.indexOf('acknowledgePageAction(target, target.title)') < sync.indexOf('requestCurrentProviderRefresh(true, true)'), 'the exact marker must be acknowledged before slow network work is queued');
+  assert.doesNotMatch(sync, /await (?:refreshPageBalances|requestCurrentProviderRefresh)\(/);
+  assert.ok(sync.indexOf('acknowledgePageAction(target, target.title, UPDATE_GLOBAL)') < sync.indexOf('refreshPageBalances('), 'the exact marker must be acknowledged before network work is queued');
   assert.doesNotMatch(source, /bindingCalled|REFRESH_BINDING|HUB_BINDING/);
 });
 
-test('queued current-provider refreshes inject only the final coalesced result', () => {
+test('queued refreshes coalesce independently by provider', () => {
   const source = hostSource();
   const refresh = source.slice(source.indexOf('function requestCurrentProviderRefresh('), source.indexOf('function openHubFromAction('));
 
-  assert.match(refresh, /if \(currentProviderRefreshPending\)[\s\S]*currentProviderRefreshInjectPending = true/);
-  assert.match(refresh, /else await requestTargetSync\(\{ audit: true \}\)/);
-  assert.match(refresh, /currentProviderQueryActive = true[\s\S]*currentProviderQueryActive = false/);
-  assert.match(source, /if \(currentProviderQueryActive && !repository\.getAggregation\(\)\) return \{ installed: false, deferred: audit \|\| targetIdentityChanged \}/);
+  assert.match(refresh, /balanceRefreshes\.get\(providerId\)/);
+  assert.match(refresh, /active\.trailing \|\|= force/);
+  assert.match(refresh, /while \(refresh\.trailing\)/);
+  assert.match(refresh, /balanceRefreshes\.delete\(providerId\);[\s\S]*requestTargetSync\(\{ audit: true \}\)/);
 });
 
 test('an injector audit deferred by Browse remains pending until a safe target snapshot', () => {
@@ -100,13 +100,13 @@ test('an injector audit deferred by Browse remains pending until a safe target s
   assert.match(request, /catch \(error\) \{[\s\S]*targetAuditPending \|\|= currentAudit;/);
 });
 
-test('a failed injector audit never accelerates maintenance beyond the one-second action poll', () => {
+test('failed injector audits keep their backoff while aggregation polls for actions faster', () => {
   const source = hostSource();
   const delay = source.slice(source.indexOf('function nextMaintenanceDelay('), source.indexOf('async function loop('));
 
   assert.match(delay, /const injectorAuditDelay = targetAuditPending\s*\? PAGE_ACTION_POLL_MS\s*: until\(lastInjectorAuditAt, INJECTOR_AUDIT_MS\)/);
   assert.match(delay, /controlWatcher \? injectorAuditDelay : WATCHER_RETRY_MS/);
-  assert.match(delay, /PAGE_ACTION_POLL_MS,\s*injectorAuditDelay,/);
+  assert.match(delay, /routes \? AGGREGATION_PAGE_ACTION_POLL_MS : PAGE_ACTION_POLL_MS/);
 });
 
 test('failed one-shot installs use keyed bounded backoff without delaying page-action snapshots', () => {
@@ -124,13 +124,13 @@ test('failed one-shot installs use keyed bounded backoff without delaying page-a
   assert.match(source, /targetInstallRetryMs: targetInstallBackoff\.remainingMs\(\)/);
 });
 
-test('database changes refresh a remote recent-request snapshot instead of leaving it stale', () => {
+test('database changes refresh remote recent requests for interested pages', () => {
   const source = hostSource();
   const watcher = source.slice(source.indexOf('function startDatabaseWatcher()'), source.indexOf('function startControlWatcher()'));
 
-  assert.match(source, /function shouldRefreshRemoteRecentRequests\(\)/);
-  assert.match(source, /requestRecentRequestsRefresh\(\)/);
-  assert.match(watcher, /recentRequestInterest\.active\(\) \? syncRecentRequests\(\) : false;[\s\S]*shouldRefreshRemoteRecentRequests\(\)[\s\S]*scheduleRemoteRecentRequestsRefresh\(\)/);
+  assert.match(source, /recentRequestInterest\.has\(page\.id\)/);
+  assert.match(source, /REMOTE_RECENT_REQUEST_SOURCES\.has\(recent\.payload\?\.recentRequestsSource\)/);
+  assert.match(watcher, /syncRecentRequestsAfterDatabaseChange\(\)/);
 });
 
 test('database-triggered remote recent-request refreshes are debounced', () => {
@@ -138,9 +138,8 @@ test('database-triggered remote recent-request refreshes are debounced', () => {
   const watcher = source.slice(source.indexOf('function startDatabaseWatcher()'), source.indexOf('function startControlWatcher()'));
 
   assert.match(source, /const REMOTE_RECENT_REQUEST_REFRESH_DEBOUNCE_MS = 750;/);
-  assert.match(source, /function scheduleRemoteRecentRequestsRefresh\(\)/);
-  assert.match(source, /setTimeout\(\(\) => \{[\s\S]*requestRecentRequestsRefresh\(\)/);
-  assert.match(watcher, /scheduleRemoteRecentRequestsRefresh\(\)/);
+  assert.match(source, /setTimeout\(\(\) => refreshRecentRequests\(page, recent, provider\), REMOTE_RECENT_REQUEST_REFRESH_DEBOUNCE_MS\)/);
+  assert.match(watcher, /syncRecentRequestsAfterDatabaseChange\(\)/);
 });
 
 test('recent request status code zero is normalized as unknown rather than failure', () => {
@@ -183,7 +182,7 @@ test('host watches explicit remount requests from the launcher', () => {
   assert.match(source, /requestTargetSync\(\{ audit: true \}\)/);
 });
 
-test('host schedules only the current CCSwitch provider and leaves Hub providers manual', () => {
+test('host schedules visible aggregation providers or the current CCSwitch provider', () => {
   const source = hostSource();
   const loop = source.slice(source.indexOf('async function loop()'), source.indexOf('function shutdown('));
 
@@ -197,45 +196,35 @@ test('host schedules only the current CCSwitch provider and leaves Hub providers
   assert.match(loop, /requestTargetSync\(\{ audit: auditDue \|\| providersChanged \|\| recentRequestsChanged \}\)/);
   assert.match(source, /currentProviderRefreshIntervalMs\(provider/);
   assert.match(source, /hubService\.refreshProvider\(provider\.id\)/);
-  assert.match(loop, /providersChanged \? requestCurrentProviderRefresh\(false, true\)/);
-  assert.match(source, /action\.action === 'refresh'[\s\S]*requestCurrentProviderRefresh\(true, true\)/);
+  assert.match(loop, /if \(providersChanged\) scheduleCurrentProviderRefresh\(\)/);
+  assert.match(source, /page\.selections\.values\(\)/);
+  assert.match(source, /else if \(defaultProvider\) selectedIds\.add\(defaultProvider\.id\)/);
   assert.doesNotMatch(source, /hubService\.refreshAll\(\)|refreshBrowserProviders|observeBrowserCompanion/);
 });
 
-test('host keeps the bounded one-second page-title action poll for responsive composer actions', () => {
+test('host keeps a bounded page-title action poll without an extra action endpoint', () => {
   const source = hostSource();
 
   assert.match(source, /const PAGE_ACTION_POLL_MS = 1_000/);
+  assert.match(source, /const AGGREGATION_PAGE_ACTION_POLL_MS = 250/);
   assert.match(source, /decodePageActionQueue|recentActionSignatures/);
   assert.doesNotMatch(source, /actionEndpoint|onAction:\s*handlePageAction/);
-});
-
-test('host keeps page-action polling at one second while a mounted page is idle', () => {
-  const source = hostSource();
-  const delay = source.slice(source.indexOf('function nextMaintenanceDelay('), source.indexOf('async function loop('));
-
-  assert.match(delay, /PAGE_ACTION_POLL_MS/);
-  assert.doesNotMatch(delay, /PAGE_ACTION_IDLE_POLL_MS/);
 });
 
 test('current-provider scheduling resumes from the cached query timestamp after a host reload', () => {
   const source = hostSource();
 
-  assert.match(source, /const cachedQueryAt = Date\.parse\(String\(lastPayload\.updatedAt \|\| ''\)\)/);
-  assert.match(source, /let lastQueryAt = Number\.isFinite\(cachedQueryAt\) \? Math\.min\(Date\.now\(\), cachedQueryAt\) : 0/);
+  assert.match(source, /const timestamp = Date\.parse\(footerBalance\(id\)\?\.lastAttemptAt \|\| ''\)/);
+  assert.match(source, /const lastAttempt = Number\.isFinite\(timestamp\) \? Math\.min\(now, timestamp\) : 0/);
 });
 
-test('current-provider configuration changes bypass the cached five-minute query interval', () => {
+test('the current-provider migration cache and completed refreshes require matching fingerprints', () => {
   const source = hostSource();
-  const refresh = source.slice(source.indexOf('async function refreshCurrentProvider('), source.indexOf('function requestCurrentProviderRefresh('));
+  const refresh = source.slice(source.indexOf('function requestCurrentProviderRefresh('), source.indexOf('function openHubFromAction('));
 
   assert.match(source, /function providerRefreshSignature\(provider\)/);
-  assert.match(refresh, /const providerConfigurationChanged = providerSignature !== lastProviderSignature/);
-  assert.match(refresh, /!providerConfigurationChanged && !due/);
-  assert.match(refresh, /const syncResult = syncHubProviders\(\)/);
-  assert.match(refresh, /providerRefreshSignature\(hubProvider\) !== providerSignature/);
-  assert.doesNotMatch(refresh, /if \(!hubService\.findProvider\(provider\.id\)\) hubService\.syncProviders\(\)/);
-  assert.match(refresh, /lastProviderSignature = providerSignature/);
+  assert.match(source, /cachedProviderSignature === providerRefreshSignature\(defaultProvider\)/);
+  assert.match(refresh, /providerRefreshSignature\(current\) !== signature/);
 });
 
 test('database change tokens advance only after a successful provider sync', () => {
@@ -281,46 +270,41 @@ test('database watcher coalesces file bursts with a low-latency debounce', () =>
   assert.ok(Number(debounce[1]) >= 75 && Number(debounce[1]) <= 150, 'debounce should coalesce WAL bursts without visible delay');
   assert.match(watcher, /if \(databaseWatchTimer\) clearTimeout\(databaseWatchTimer\)/);
   assert.match(watcher, /const syncResult = syncHubProviders\(\)/);
-  assert.match(watcher, /recentRequestInterest\.active\(\) \? syncRecentRequests\(\) : false/);
-  assert.match(watcher, /if \(syncResult\.changed\) requestCurrentProviderRefresh\(false, true\)/);
-  assert.match(watcher, /else if \(recentRequestsChanged\) requestTargetSync\(\{ audit: true \}\)/);
+  assert.match(watcher, /syncRecentRequestsAfterDatabaseChange\(\)/);
+  assert.match(watcher, /if \(syncResult\.changed\) scheduleCurrentProviderRefresh\(\)/);
+  assert.match(watcher, /if \(syncResult\.changed \|\| recentRequestsChanged\) requestTargetSync\(\{ audit: true \}\)/);
   assert.match(watcher, /}, DATABASE_WATCH_DEBOUNCE_MS\);/);
 });
 
 test('remote recent-request refreshes require an interested mounted target', () => {
   const source = hostSource();
-  const predicate = source.slice(source.indexOf('function shouldRefreshRemoteRecentRequests('), source.indexOf('function scheduleRemoteRecentRequestsRefresh('));
+  const predicate = source.slice(source.indexOf('function syncRecentRequestProvider('), source.indexOf('async function refreshRecentRequests('));
   const targetSync = source.slice(source.indexOf('async function syncTargets('), source.indexOf('function requestTargetSync('));
 
-  assert.match(predicate, /recentRequestInterest\.active\(\)/);
-  assert.match(targetSync, /requests-open/);
-  assert.match(targetSync, /requests-close/);
+  assert.match(predicate, /if \(!request \|\| !recentRequestInterest\.has\(page\.id\)\) return cancelRecentRequestsRefresh\(page\)/);
+  assert.match(targetSync, /acceptPageState\(target\.id, snapshot\)/);
   assert.match(targetSync, /recentRequestInterest\.retain\(targetIds\)/);
 });
 
 test('recent-request work stays dormant without interest and active work is cancelled on close', () => {
   const source = hostSource();
-  const currentRefresh = source.slice(source.indexOf('async function refreshCurrentProvider('), source.indexOf('function requestCurrentProviderRefresh('));
-  const loop = source.slice(source.indexOf('async function loop()'), source.indexOf('function shutdown('));
-  const targetSync = source.slice(source.indexOf('async function syncTargets('), source.indexOf('function requestTargetSync('));
+  const accept = source.slice(source.indexOf('function acceptPageState('), source.indexOf('function refreshPageBalances('));
+  const cancel = source.slice(source.indexOf('function cancelRecentRequestsRefresh('), source.indexOf('function syncRecentRequestProvider('));
 
-  assert.match(currentRefresh, /if \(recentRequestInterest\.active\(\)\) syncRecentRequests\(provider\)/);
-  assert.doesNotMatch(loop, /\n\s*syncRecentRequests\(\);/);
-  assert.match(source, /let recentRequestsRefreshController = null/);
+  assert.match(accept, /if \(!request\) recentRequestInterest\.close\(targetId\)/);
+  assert.match(cancel, /page\.recent\.controller\?\.abort/);
   assert.match(source, /hubService\.queryRequestUsage\(provider\.id, \{ limit: RECENT_REQUEST_LIMIT, signal: controller\.signal \}\)/);
-  assert.match(targetSync, /action\.action === 'requests-close'[\s\S]*cancelRecentRequestsRefresh\(\)/);
 });
 
 test('request-log changes push a bounded local history without refreshing provider balances', () => {
   const source = hostSource();
-  const recent = source.slice(source.indexOf('function payloadWithRecentRequests('), source.indexOf('function wakeFallbackPoll('));
+  const recent = source.slice(source.indexOf('function updateRecentRequestsState('), source.indexOf('function wakeFallbackPoll('));
   const watcher = source.slice(source.indexOf('function startDatabaseWatcher()'), source.indexOf('function startControlWatcher()'));
 
   assert.match(source, /const RECENT_REQUEST_LIMIT = 10/);
-  assert.match(recent, /repository\.getRecentRequests\(providerId, RECENT_REQUEST_LIMIT\)/);
-  assert.match(recent, /const matches = Boolean\(providerId && providerId === recentRequestProviderId\)/);
-  assert.match(recent, /recentRequests: matches \? recentRequests : \[\]/);
-  assert.match(watcher, /else if \(recentRequestsChanged\) requestTargetSync\(\{ audit: true \}\)/);
+  assert.match(recent, /repository\.getRecentRequests\(provider\.id, RECENT_REQUEST_LIMIT\)/);
+  assert.match(recent, /composerId: recent\.composerId,\s*token: recent\.token,\s*providerId: recent\.providerId/);
+  assert.match(watcher, /if \(syncResult\.changed \|\| recentRequestsChanged\) requestTargetSync\(\{ audit: true \}\)/);
   assert.doesNotMatch(watcher, /recentRequestsChanged[^\n]*requestCurrentProviderRefresh/);
   assert.match(source, /delete cachePayload\.recentRequests/);
 });

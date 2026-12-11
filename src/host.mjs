@@ -6,7 +6,7 @@ import { ProviderRepository } from './provider-repository.mjs';
 import { ProviderRequestUsageEngine } from './provider-request-usage.mjs';
 import { ProviderTemplateStore } from './provider-templates.mjs';
 import { HubServer } from './hub-server.mjs';
-import { currentProviderRefreshIntervalMs, RecentRequestInterestTracker } from './host-scheduling.mjs';
+import { currentProviderRefreshIntervalMs, RecentRequestInterestTracker, resolveComposerProviderId } from './host-scheduling.mjs';
 import { ProviderQueryEngine } from './hub-provider-adapters.mjs';
 import { hubItemToUsagePayload, HubService, safeHubMessage } from './hub-service.mjs';
 import { buildInjectorScript, INJECTOR_VERSION, UPDATE_GLOBAL } from './injector-script.mjs';
@@ -15,12 +15,13 @@ import { decodePageActionQueue } from './page-action-channel.mjs';
 import { isProcessAlive, ProcessExitMonitor } from './process-lifecycle.mjs';
 import { getDefaultDatabasePath } from './platform.mjs';
 import { secureAtomicWriteFileSync, secureMkdirSync, secureWriteFileSync } from './secure-files.mjs';
-import { acknowledgePageAction, installTargetOnce, readTargetSelection, settleTargetOperations } from './target-session.mjs';
+import { acknowledgePageAction, installTargetOnce, settleTargetOperations } from './target-session.mjs';
 
 const DATABASE_WATCH_DEBOUNCE_MS = 100;
 const CURRENT_PROVIDER_REFRESH_MS = 300_000;
 const WATCHER_RETRY_MS = 1_000;
 const PAGE_ACTION_POLL_MS = 1_000;
+const AGGREGATION_PAGE_ACTION_POLL_MS = 250;
 const DATABASE_AUDIT_MS = 60_000;
 const INJECTOR_AUDIT_MS = 300_000;
 const STATUS_HEARTBEAT_MS = 300_000;
@@ -162,17 +163,10 @@ if (cachedUsage) {
     cachedProviderSignature = '';
   }
 }
-if (cachedUsage) delete cachedUsage.providerSignature;
 let lastPayload = cachedUsage || { status: 'loading', providerName: 'CCSwitch', message: '读取中…' };
-let selectedModel = '';
-let selectedConversationId = '';
-let selectedProviderId = '';
-let displaySelectionRevision = 0;
-let currentProviderRefreshRevision = 0;
-const cachedQueryAt = Date.parse(String(lastPayload.updatedAt || ''));
-let lastProviderId = lastPayload.providerId || '';
-let lastProviderSignature = cachedProviderSignature;
-let lastQueryAt = Number.isFinite(cachedQueryAt) ? Math.min(Date.now(), cachedQueryAt) : 0;
+const pageStates = new Map();
+let routes = null;
+let defaultProvider = null;
 let stopped = false;
 let stopReason = null;
 let lastStatusWriteAt = 0;
@@ -181,6 +175,7 @@ let lastHubError = null;
 let mountedPages = 0;
 let mountedTargetIds = new Set();
 let lastInjectorAuditAt = 0;
+let lastFooterRevision = -1;
 const recentActionSignatures = new Set();
 const recentActionSignatureOrder = [];
 let databaseWatcher = null;
@@ -189,28 +184,13 @@ let databaseChangeToken = repository.getChangeToken();
 let lastDatabaseAuditAt = Date.now();
 let controlWatcher = null;
 let currentProviderRefreshTimer = null;
-let currentProviderRefreshPromise = null;
-let currentProviderRefreshPending = false;
-let currentProviderRefreshForcePending = false;
-let currentProviderRefreshInjectPending = false;
-let currentProviderQueryActive = false;
+const balanceRefreshes = new Map();
+const balanceRetryAt = new Map();
 let targetSyncPromise = null;
 let targetSyncPending = false;
 let targetAuditPending = false;
 let fallbackWake = null;
 let lastHubStartAttemptAt = 0;
-let recentRequestProviderId = '';
-let recentRequests = [];
-let recentRequestsSignature = '';
-let recentRequestsLoading = false;
-let recentRequestsSource = 'ccswitch_local';
-let recentRequestsPreciseCost = false;
-let recentRequestsFetchedAt = '';
-let recentRequestsMessage = '';
-let recentRequestsRefreshPromise = null;
-let recentRequestsRefreshPending = false;
-let recentRequestsRefreshController = null;
-let remoteRecentRequestsRefreshTimer = null;
 const recentRequestInterest = new RecentRequestInterestTracker();
 let codexProcessMonitor = null;
 let lastUsageCacheError = '';
@@ -228,13 +208,14 @@ function writeStatus(extra = {}) {
     port: args.port,
     provider: lastPayload.providerName || '',
     usageStatus: lastPayload.status || 'loading',
+    error: lastPayload.queryError || (lastPayload.status === 'error' ? lastPayload.message || null : null),
     eventDrivenTargets: false,
     databaseWatch: stopping ? false : Boolean(databaseWatcher),
     controlWatch: stopping ? false : Boolean(controlWatcher),
     fallbackPollMs: WATCHER_RETRY_MS,
     databaseAuditMs: DATABASE_AUDIT_MS,
     targetAuditMs: INJECTOR_AUDIT_MS,
-    pageActionPollMs: PAGE_ACTION_POLL_MS,
+    pageActionPollMs: routes ? AGGREGATION_PAGE_ACTION_POLL_MS : PAGE_ACTION_POLL_MS,
     codexProcessPollMs: CODEX_PROCESS_POLL_MS,
     targetInstallFailures: targetInstallBackoff.failures,
     targetInstallRetryMs: targetInstallBackoff.remainingMs(),
@@ -280,65 +261,38 @@ function providerRefreshSignature(provider) {
   return hubService.getProviderConfigurationFingerprint(provider);
 }
 
-function getDisplayProvider() {
-  return repository.getForModel(selectedModel);
+function resolveProviderId(model) {
+  return resolveComposerProviderId(model, routes, defaultProvider?.id || '');
 }
 
-function displayPayload() {
-  const aggregationEnabled = Boolean(repository.getAggregation());
-  const provider = getDisplayProvider();
-  const matches = provider && lastPayload.providerId === provider.id;
-  return {
-    ...(matches || !aggregationEnabled ? lastPayload : {
-      status: provider ? 'loading' : 'error',
-      providerId: provider?.id || '',
-      providerName: provider?.name || '聚合模式',
-      message: provider ? '读取中…' : selectedModel ? '当前模型未匹配到聚合供应商' : '正在识别当前对话供应商…',
-      recentRequests: [],
-    }),
-    aggregationEnabled,
-    selectionModel: aggregationEnabled ? selectedModel : '',
-  };
-}
-
-function acceptSelection(selection) {
-  const model = selection?.model || '';
-  const conversationId = selection?.conversationId || '';
-  const provider = repository.getForModel(model);
-  const providerId = provider?.id || '';
-  if (model === selectedModel && conversationId === selectedConversationId && providerId === selectedProviderId) return false;
-  const providerChanged = providerId !== selectedProviderId;
-  selectedModel = model;
-  selectedConversationId = conversationId;
-  selectedProviderId = providerId;
-  if (providerChanged) {
-    displaySelectionRevision += 1;
-    cancelRecentRequestsRefresh();
-    updateRecentRequestsState(null, []);
-    if (lastPayload.providerId !== providerId) {
-      lastPayload = {
-        status: provider ? 'loading' : 'error', providerId, providerName: provider?.name || '聚合模式',
-        message: provider ? '读取中…' : '当前模型未匹配到聚合供应商',
-      };
-    }
+function footerBalance(providerId) {
+  const balance = hubService.getFooterBalance(providerId);
+  if (balance && !balance.lastAttemptAt && cachedUsage?.providerId === providerId
+    && defaultProvider?.id === providerId && cachedProviderSignature === providerRefreshSignature(defaultProvider)) {
+    return { payload: cachedUsage, lastAttemptAt: cachedUsage.updatedAt };
   }
-  if (providerChanged || !currentProviderQueryActive) requestCurrentProviderRefresh(false, true);
-  if (recentRequestInterest.active()) requestRecentRequestsRefresh();
-  requestTargetSync({ audit: true });
-  return true;
+  return balance;
 }
 
-function payloadWithRecentRequests(payload) {
-  const providerId = String(payload?.providerId || '');
-  const matches = Boolean(providerId && providerId === recentRequestProviderId);
+function footerSnapshot() {
+  const ids = new Set(routes?.values());
+  if (defaultProvider) ids.add(defaultProvider.id);
+  const balances = new Map();
+  for (const id of ids) {
+    const balance = footerBalance(id);
+    if (balance) balances.set(id, balance.payload);
+  }
+  const mainPage = pageStates.values().next().value;
+  const model = mainPage?.selections.values().next().value;
+  lastPayload = balances.get(resolveProviderId(model)) || {
+    status: routes && !model ? 'loading' : 'error',
+    providerName: routes ? '聚合模式' : 'CCSwitch',
+    message: routes ? (model ? '当前模型未匹配到聚合供应商' : '') : '没有找到当前 Codex 供应商',
+  };
   return {
-    ...payload,
-    recentRequests: matches ? recentRequests : [],
-    recentRequestsLoading: matches ? recentRequestsLoading : false,
-    recentRequestsSource: matches ? recentRequestsSource : '',
-    recentRequestsPreciseCost: matches ? recentRequestsPreciseCost : false,
-    recentRequestsFetchedAt: matches ? recentRequestsFetchedAt : '',
-    recentRequestsMessage: matches ? recentRequestsMessage : '',
+    routes: routes ? [...routes] : null,
+    defaultProviderId: defaultProvider?.id || '',
+    balances: [...balances],
   };
 }
 
@@ -381,223 +335,128 @@ function normalizedRecentRequest(item, defaults = {}) {
   };
 }
 
-function updateRecentRequestsState(provider, items, options = {}) {
-  const providerId = String(provider?.id || '');
-  const nextRequests = providerId
-    ? (Array.isArray(items) ? items : []).slice(0, RECENT_REQUEST_LIMIT).map(item => normalizedRecentRequest(item, options))
-    : [];
-  const nextState = {
-    providerId,
-    requests: nextRequests,
-    loading: options.loading === true,
-    source: String(options.source || (providerId ? 'ccswitch_local' : '')),
-    preciseCost: options.preciseCost === true,
-    fetchedAt: String(options.fetchedAt || ''),
-    message: options.message ? safeMessage(options.message) : '',
+function updateRecentRequestsState(recent, items, options = {}) {
+  const payload = {
+    composerId: recent.composerId,
+    token: recent.token,
+    providerId: recent.providerId,
+    recentRequests: (Array.isArray(items) ? items : []).slice(0, RECENT_REQUEST_LIMIT)
+      .map(item => normalizedRecentRequest(item, options)),
+    recentRequestsLoading: options.loading === true,
+    recentRequestsSource: options.source || '',
+    recentRequestsPreciseCost: options.preciseCost === true,
+    recentRequestsFetchedAt: options.fetchedAt || '',
+    recentRequestsMessage: options.message ? safeMessage(options.message) : '',
   };
-  const nextSignature = JSON.stringify(nextState);
-  if (nextSignature === recentRequestsSignature) return false;
-  recentRequestProviderId = providerId;
-  recentRequests = nextRequests;
-  recentRequestsLoading = nextState.loading;
-  recentRequestsSource = nextState.source;
-  recentRequestsPreciseCost = nextState.preciseCost;
-  recentRequestsFetchedAt = nextState.fetchedAt;
-  recentRequestsMessage = nextState.message;
-  recentRequestsSignature = nextSignature;
-
-  if (providerId && String(lastPayload?.providerId || '') === providerId) {
-    lastPayload = payloadWithRecentRequests(lastPayload);
-    return true;
-  }
-  if (providerId && !lastPayload?.providerId && lastPayload?.status === 'loading') {
-    lastPayload = payloadWithRecentRequests({
-      ...lastPayload,
-      providerId,
-      providerName: provider.name,
-      websiteUrl: provider.websiteUrl,
-    });
-    return true;
-  }
-  return false;
+  const signature = JSON.stringify(payload);
+  if (signature === recent.signature) return false;
+  recent.payload = payload;
+  recent.signature = signature;
+  return true;
 }
 
-function syncRecentRequests(providerOverride = undefined, options = {}) {
-  try {
-    const provider = providerOverride === undefined ? getDisplayProvider() : providerOverride;
-    const providerId = String(provider?.id || '');
-    if (
-      options.force !== true
-      && providerId
-      && providerId === recentRequestProviderId
-      && REMOTE_RECENT_REQUEST_SOURCES.has(recentRequestsSource)
-    ) return false;
-    const followsCodexLogin = provider?.followsCodexLogin === true;
-    const nextRequests = providerId && !followsCodexLogin ? repository.getRecentRequests(providerId, RECENT_REQUEST_LIMIT) : [];
-    return updateRecentRequestsState(provider, nextRequests, {
-      source: followsCodexLogin ? 'openai_codex_session' : 'ccswitch_local',
-      preciseCost: false,
-      costExact: false,
-      costSource: 'ccswitch_local',
-      costUnit: 'USD',
-      loading: providerId === recentRequestProviderId && recentRequestsLoading,
-      fetchedAt: String(nextRequests[0]?.createdAt || ''),
-      message: '',
-    });
-  } catch {
-    return false;
-  }
-}
-
-function shouldRefreshRemoteRecentRequests() {
-  return Boolean(
-    recentRequestInterest.active()
-    && recentRequestProviderId
-    && REMOTE_RECENT_REQUEST_SOURCES.has(recentRequestsSource)
-  );
-}
-
-function cancelRemoteRecentRequestsRefresh() {
-  if (!remoteRecentRequestsRefreshTimer) return;
-  clearTimeout(remoteRecentRequestsRefreshTimer);
-  remoteRecentRequestsRefreshTimer = null;
-}
-
-function cancelRecentRequestsRefresh() {
-  cancelRemoteRecentRequestsRefresh();
-  recentRequestsRefreshPending = false;
-  if (recentRequestsRefreshController && !recentRequestsRefreshController.signal.aborted) {
-    recentRequestsRefreshController.abort(new Error('最近请求面板已关闭'));
-  }
-}
-
-function scheduleRemoteRecentRequestsRefresh() {
-  if (!shouldRefreshRemoteRecentRequests() || stopped) return;
-  cancelRemoteRecentRequestsRefresh();
-  remoteRecentRequestsRefreshTimer = setTimeout(() => {
-    remoteRecentRequestsRefreshTimer = null;
-    requestRecentRequestsRefresh();
-  }, REMOTE_RECENT_REQUEST_REFRESH_DEBOUNCE_MS);
-}
-
-async function refreshRecentRequests() {
-  let provider;
-  const selectionRevision = displaySelectionRevision;
-  try {
-    provider = getDisplayProvider();
-  } catch (error) {
-    const payloadProvider = lastPayload?.providerId ? {
-      id: lastPayload.providerId,
-      name: lastPayload.providerName,
-      websiteUrl: lastPayload.websiteUrl,
-    } : null;
-    updateRecentRequestsState(payloadProvider, recentRequests, {
-      source: recentRequestsSource,
-      preciseCost: recentRequestsPreciseCost,
-      loading: false,
-      fetchedAt: recentRequestsFetchedAt,
-      message: safeMessage(error),
-    });
-    requestTargetSync({ audit: true });
-    return;
-  }
-  if (!provider) {
-    updateRecentRequestsState(null, [], { message: '没有找到当前 Codex 供应商' });
-    lastPayload = payloadWithRecentRequests(lastPayload);
-    requestTargetSync({ audit: true });
-    return;
-  }
-
-  if (String(provider.id) !== recentRequestProviderId) syncRecentRequests(provider, { force: true });
-  updateRecentRequestsState(provider, recentRequests, {
-    source: recentRequestsSource,
-    preciseCost: recentRequestsPreciseCost,
-    loading: true,
-    fetchedAt: recentRequestsFetchedAt,
-    message: '',
+function syncLocalRecentRequests(recent, provider, options = {}) {
+  const followsCodexLogin = provider?.followsCodexLogin === true;
+  const items = provider && !followsCodexLogin ? repository.getRecentRequests(provider.id, RECENT_REQUEST_LIMIT) : [];
+  return updateRecentRequestsState(recent, items, {
+    source: followsCodexLogin ? 'openai_codex_session' : 'ccswitch_local',
+    costExact: false,
+    costSource: 'ccswitch_local',
+    costUnit: 'USD',
+    fetchedAt: String(items[0]?.createdAt || ''),
+    ...options,
   });
-  requestTargetSync({ audit: true });
+}
 
-  const controller = new AbortController();
-  recentRequestsRefreshController = controller;
+function cancelRecentRequestsRefresh(page) {
+  if (!page.recent) return false;
+  clearTimeout(page.recent.timer);
+  page.recent.controller?.abort(new Error('最近请求面板已切换或关闭'));
+  page.recent = null;
+  return true;
+}
+
+function syncRecentRequestProvider(page) {
+  const request = page.requests;
+  if (!request || !recentRequestInterest.has(page.id)) return cancelRecentRequestsRefresh(page);
+  const providerId = resolveProviderId(request.model);
+  const provider = hubService.findProvider(providerId);
+  const matched = provider?.id === providerId ? provider : null;
+  const configuration = providerRefreshSignature(matched);
+  if (page.recent?.composerId === request.composerId && page.recent.token === request.token
+    && page.recent.providerId === (matched?.id || '') && page.recent.configuration === configuration) return false;
+
+  cancelRecentRequestsRefresh(page);
+  const recent = { composerId: request.composerId, token: request.token, providerId: matched?.id || '', configuration };
+  page.recent = recent;
+  if (!matched) {
+    updateRecentRequestsState(recent, [], { message: '当前会话没有可查询的供应商' });
+    return true;
+  }
   try {
-    const syncResult = syncHubProviders();
-    if (!syncResult.succeeded) throw syncResult.error;
+    syncLocalRecentRequests(recent, matched, { loading: true });
+  } catch {
+    updateRecentRequestsState(recent, [], { loading: true });
+  }
+  void refreshRecentRequests(page, recent, matched);
+  return true;
+}
+
+async function refreshRecentRequests(page, recent, provider) {
+  if (page.recent !== recent || stopped) return;
+  if (recent.controller) {
+    recent.refreshAgain = true;
+    return;
+  }
+  const controller = new AbortController();
+  recent.controller = controller;
+  recent.refreshAgain = false;
+  try {
     const result = await hubService.queryRequestUsage(provider.id, { limit: RECENT_REQUEST_LIMIT, signal: controller.signal });
-    const currentProvider = getDisplayProvider();
-    if (selectionRevision !== displaySelectionRevision || controller.signal.aborted
-      || !currentProvider || String(currentProvider.id) !== String(provider.id)) return;
-    if (provider.followsCodexLogin && (
-      !currentProvider.followsCodexLogin
-      || currentProvider.isProxyRoute !== provider.isProxyRoute
-      || currentProvider.auth?.tokens?.account_id !== provider.auth?.tokens?.account_id
-    )) return;
-    updateRecentRequestsState(provider, result?.items, {
+    if (controller.signal.aborted || page.recent !== recent) return;
+    updateRecentRequestsState(recent, result?.items, {
       source: String(result?.source || 'ccswitch_local'),
       preciseCost: result?.preciseCostAvailable === true,
-      loading: false,
       fetchedAt: String(result?.fetchedAt || new Date().toISOString()),
       message: String(result?.message || ''),
     });
   } catch (error) {
-    if (controller.signal.aborted || selectionRevision !== displaySelectionRevision) return;
-    if (provider.followsCodexLogin) {
-      updateRecentRequestsState(provider, [], {
-        source: 'openai_codex_session',
-        message: `无法读取 Codex 官方会话：${safeMessage(error)}`,
-      });
-      return;
-    }
+    if (controller.signal.aborted || page.recent !== recent) return;
+    const message = safeMessage(error);
     try {
-      const fallbackRows = repository.getRecentRequests(provider.id, RECENT_REQUEST_LIMIT);
-      updateRecentRequestsState(provider, fallbackRows, {
-        source: 'ccswitch_local',
-        preciseCost: false,
-        costExact: false,
-        costSource: 'ccswitch_local',
-        costUnit: 'USD',
-        loading: false,
-        fetchedAt: String(fallbackRows[0]?.createdAt || ''),
-        message: `第三方逐请求用量查询失败，显示 CCSwitch 本地估算：${safeMessage(error)}`,
-      });
-    } catch (fallbackError) {
-      updateRecentRequestsState(provider, recentRequests, {
-        source: recentRequestsSource,
-        preciseCost: recentRequestsPreciseCost,
-        loading: false,
-        fetchedAt: recentRequestsFetchedAt,
-        message: `逐请求用量查询失败：${safeMessage(fallbackError || error)}`,
-      });
+      syncLocalRecentRequests(recent, provider, { message: provider.followsCodexLogin
+        ? '无法读取 Codex 官方会话：' + message
+        : '第三方逐请求用量查询失败，显示 CCSwitch 本地估算：' + message });
+    } catch {
+      updateRecentRequestsState(recent, [], { message: '逐请求用量查询失败：' + message });
     }
   } finally {
-    if (recentRequestsRefreshController === controller) recentRequestsRefreshController = null;
-    if (selectionRevision === displaySelectionRevision && String(provider.id) === recentRequestProviderId && recentRequestsLoading) {
-      updateRecentRequestsState(provider, recentRequests, {
-        source: recentRequestsSource,
-        preciseCost: recentRequestsPreciseCost,
-        loading: false,
-        fetchedAt: recentRequestsFetchedAt,
-        message: recentRequestsMessage,
-      });
+    recent.controller = null;
+    if (page.recent === recent && !stopped) {
+      requestTargetSync({ audit: true });
+      if (recent.refreshAgain) void refreshRecentRequests(page, recent, provider);
     }
-    requestTargetSync({ audit: true });
   }
 }
 
-function requestRecentRequestsRefresh() {
-  if (remoteRecentRequestsRefreshTimer) {
-    clearTimeout(remoteRecentRequestsRefreshTimer);
-    remoteRecentRequestsRefreshTimer = null;
-  }
-  recentRequestsRefreshPending = true;
-  if (recentRequestsRefreshPromise) return recentRequestsRefreshPromise;
-  recentRequestsRefreshPromise = (async () => {
-    while (recentRequestsRefreshPending && !stopped) {
-      recentRequestsRefreshPending = false;
-      await refreshRecentRequests();
+function syncRecentRequestsAfterDatabaseChange() {
+  let changed = false;
+  for (const page of pageStates.values()) {
+    if (syncRecentRequestProvider(page)) {
+      changed = true;
+      continue;
     }
-  })().finally(() => { recentRequestsRefreshPromise = null; });
-  return recentRequestsRefreshPromise;
+    const recent = page.recent;
+    const provider = hubService.findProvider(recent?.providerId);
+    if (!provider || !recent) continue;
+    if (REMOTE_RECENT_REQUEST_SOURCES.has(recent.payload?.recentRequestsSource)) {
+      clearTimeout(recent.timer);
+      recent.timer = setTimeout(() => refreshRecentRequests(page, recent, provider), REMOTE_RECENT_REQUEST_REFRESH_DEBOUNCE_MS);
+    } else if (!recent.controller) {
+      try { changed = syncLocalRecentRequests(recent, provider) || changed; } catch {}
+    }
+  }
+  return changed;
 }
 
 function wakeFallbackPoll() {
@@ -617,126 +476,74 @@ async function waitForFallbackPoll(delayMs) {
   });
 }
 
-function scheduleCurrentProviderRefresh(delayMs) {
-  if (currentProviderRefreshTimer) clearTimeout(currentProviderRefreshTimer);
-  if (stopped) return;
-  currentProviderRefreshTimer = setTimeout(() => {
-    currentProviderRefreshTimer = null;
-    requestCurrentProviderRefresh(false, true);
-  }, Math.max(1_000, delayMs));
-}
-
-async function refreshCurrentProvider(force = false) {
-  let provider;
-  const selectionRevision = displaySelectionRevision;
-  try {
-    provider = getDisplayProvider();
-  } catch (error) {
-    lastPayload = { status: 'error', providerName: 'CCSwitch', message: safeMessage(error) };
-    writeStatus({ error: lastPayload.message });
-    scheduleCurrentProviderRefresh(60_000);
-    return true;
+function requestCurrentProviderRefresh(providerId, force = false) {
+  if (!providerId || stopped) return Promise.resolve();
+  const active = balanceRefreshes.get(providerId);
+  if (active) {
+    active.trailing ||= force;
+    return active.promise;
   }
 
-  if (!provider) {
-    if (recentRequestInterest.active()) syncRecentRequests(null);
-    lastProviderId = '';
-    lastProviderSignature = '';
-    lastPayload = payloadWithRecentRequests({ status: 'error', providerName: 'CCSwitch', message: repository.getAggregation()
-      ? '当前模型未匹配到聚合供应商' : '没有找到当前 Codex 供应商' });
-    writeStatus({ error: lastPayload.message });
-    scheduleCurrentProviderRefresh(60_000);
-    return true;
-  }
-
-  if (recentRequestInterest.active()) syncRecentRequests(provider);
-
-  const providerChanged = provider.id !== lastProviderId;
-  const providerSignature = providerRefreshSignature(provider);
-  const providerConfigurationChanged = providerSignature !== lastProviderSignature;
-  const intervalMs = currentProviderRefreshIntervalMs(provider, CURRENT_PROVIDER_REFRESH_MS);
-  const elapsedMs = Date.now() - lastQueryAt;
-  const due = elapsedMs >= intervalMs;
-  if (!force && !providerChanged && !providerConfigurationChanged && !due
-    && lastPayload.status === 'ok' && lastPayload.providerId === provider.id) {
-    scheduleCurrentProviderRefresh(intervalMs - elapsedMs);
-    return false;
-  }
-
-  let configurationReady = false;
-  try {
-    const syncResult = syncHubProviders();
-    if (!syncResult.succeeded) throw syncResult.error;
-    const hubProvider = hubService.findProvider(provider.id);
-    if (!hubProvider) throw new Error('当前供应商尚未同步到 Balance Hub');
-    if (providerRefreshSignature(hubProvider) !== providerSignature) {
-      throw new Error('当前供应商配置与 Balance Hub 快照不一致');
-    }
-    configurationReady = true;
-    lastProviderId = provider.id;
-    lastProviderSignature = providerSignature;
-    const item = await hubService.refreshProvider(provider.id);
-    const currentProvider = getDisplayProvider();
-    if (selectionRevision !== displaySelectionRevision || currentProvider?.id !== provider.id
-      || providerRefreshSignature(currentProvider) !== providerSignature) return false;
-    if (!item) throw new Error('当前供应商在额度刷新期间已变更');
-    lastPayload = payloadWithRecentRequests(hubItemToUsagePayload(provider, item));
-    if (lastPayload.status === 'ok') writeUsageCache(lastPayload, providerSignature);
-    lastQueryAt = Date.now();
-    const failed = ['error', 'login-required'].includes(item.status);
-    writeStatus({ error: failed ? item.message : null });
-    scheduleCurrentProviderRefresh(intervalMs);
-    return true;
-  } catch (error) {
-    if (selectionRevision !== displaySelectionRevision || getDisplayProvider()?.id !== provider.id) return false;
-    lastQueryAt = Date.now();
-    const message = safeMessage(error);
-    if (lastPayload.status === 'ok' && lastPayload.providerId === provider.id) {
-      lastPayload = { ...lastPayload, queryError: message };
-    } else {
-      lastPayload = payloadWithRecentRequests(hubItemToUsagePayload(provider, {
-        status: 'error',
-        message,
-        updatedAt: new Date().toISOString(),
-      }));
-    }
-    writeStatus({ error: message });
-    scheduleCurrentProviderRefresh(configurationReady ? intervalMs : 60_000);
-    return true;
-  }
-}
-
-function requestCurrentProviderRefresh(force = false, inject = false) {
-  currentProviderRefreshPending = true;
-  currentProviderRefreshForcePending ||= force;
-  currentProviderRefreshInjectPending ||= inject;
-  if (currentProviderRefreshPromise && currentProviderRefreshRevision === displaySelectionRevision) return currentProviderRefreshPromise;
-  const selectionRevision = displaySelectionRevision;
-  currentProviderRefreshRevision = selectionRevision;
-  const promise = (async () => {
-    while (currentProviderRefreshPending && !stopped && selectionRevision === displaySelectionRevision) {
-      const currentForce = currentProviderRefreshForcePending;
-      const currentInject = currentProviderRefreshInjectPending;
-      currentProviderRefreshPending = false;
-      currentProviderRefreshForcePending = false;
-      currentProviderRefreshInjectPending = false;
+  const refresh = { trailing: false };
+  const run = async () => {
+    do {
+      refresh.trailing = false;
       try {
-        currentProviderQueryActive = true;
-        const changed = await refreshCurrentProvider(currentForce).finally(() => {
-          if (selectionRevision === displaySelectionRevision) currentProviderQueryActive = false;
-        });
-        if (selectionRevision !== displaySelectionRevision) return;
-        if (currentInject && changed) {
-          if (currentProviderRefreshPending) currentProviderRefreshInjectPending = true;
-          else await requestTargetSync({ audit: true });
+        const provider = hubService.findProvider(providerId);
+        if (provider?.id !== providerId || stopped) return;
+        const signature = providerRefreshSignature(provider);
+        const item = await hubService.refreshProvider(provider.id);
+        if (stopped) return;
+        const current = hubService.findProvider(providerId);
+        if (!item || providerRefreshSignature(current) !== signature) continue;
+        balanceRetryAt.delete(providerId);
+        const payload = hubItemToUsagePayload(provider, item);
+        if (payload.status === 'ok' && defaultProvider?.id === providerId) {
+          writeUsageCache(payload, signature);
+          // Hub owns the live cache now. The startup fallback is a single migration read.
+          cachedUsage = null;
         }
       } catch (error) {
-        if (selectionRevision === displaySelectionRevision) writeStatus({ error: safeMessage(error) });
+        balanceRetryAt.set(providerId, Date.now() + 60_000);
+        writeStatus({ error: safeMessage(error) });
       }
+    } while (refresh.trailing);
+  };
+
+  refresh.promise = Promise.resolve().then(run).finally(() => {
+    balanceRefreshes.delete(providerId);
+    if (stopped) return;
+    requestTargetSync({ audit: true });
+    scheduleCurrentProviderRefresh();
+  });
+  balanceRefreshes.set(providerId, refresh);
+  return refresh.promise;
+}
+
+function scheduleCurrentProviderRefresh() {
+  clearTimeout(currentProviderRefreshTimer);
+  currentProviderRefreshTimer = null;
+  if (stopped) return;
+
+  const selectedIds = new Set();
+  if (routes) {
+    for (const page of pageStates.values()) {
+      for (const model of page.selections.values()) selectedIds.add(resolveProviderId(model));
     }
-  })().finally(() => { if (currentProviderRefreshPromise === promise) currentProviderRefreshPromise = null; });
-  currentProviderRefreshPromise = promise;
-  return currentProviderRefreshPromise;
+  } else if (defaultProvider) selectedIds.add(defaultProvider.id);
+  const now = Date.now();
+  let nextDue = Infinity;
+  for (const id of selectedIds) {
+    const provider = hubService.findProvider(id);
+    if (!provider || provider.id !== id || balanceRefreshes.has(id)) continue;
+    const timestamp = Date.parse(footerBalance(id)?.lastAttemptAt || '');
+    const lastAttempt = Number.isFinite(timestamp) ? Math.min(now, timestamp) : 0;
+    const interval = currentProviderRefreshIntervalMs(provider, CURRENT_PROVIDER_REFRESH_MS);
+    const dueAt = Math.max(lastAttempt + interval, balanceRetryAt.get(id) || 0);
+    if (dueAt <= now) void requestCurrentProviderRefresh(id);
+    else nextDue = Math.min(nextDue, dueAt);
+  }
+  if (Number.isFinite(nextDue)) currentProviderRefreshTimer = setTimeout(scheduleCurrentProviderRefresh, Math.max(1_000, nextDue - now));
 }
 
 function openHubFromAction() {
@@ -782,110 +589,138 @@ function acceptAction(action, targetId = '') {
   return true;
 }
 
+function releasePage(targetId) {
+  const page = pageStates.get(targetId);
+  if (page) cancelRecentRequestsRefresh(page);
+  pageStates.delete(targetId);
+  recentRequestInterest.close(targetId);
+}
+
+function acceptPageState(targetId, snapshot) {
+  if (!snapshot) return false;
+  let page = pageStates.get(targetId);
+  if (page?.epoch !== snapshot.epoch) {
+    releasePage(targetId);
+    page = { id: targetId, epoch: snapshot.epoch, completedRefreshes: new Map(), recent: null };
+    pageStates.set(targetId, page);
+  }
+  page.selections = snapshot.selections;
+  for (const id of page.completedRefreshes.keys()) {
+    if (!page.selections.has(id)) page.completedRefreshes.delete(id);
+  }
+  const request = snapshot.requests;
+  if (!request) recentRequestInterest.close(targetId);
+  else if (page.requests?.token !== request.token || page.requests.composerId !== request.composerId
+    || page.requests.model !== request.model) recentRequestInterest.open(targetId);
+  page.requests = request;
+  return syncRecentRequestProvider(page);
+}
+
+function refreshPageBalances(page, refreshes) {
+  for (const { composerId, model, token } of refreshes) {
+    const providerId = resolveProviderId(model);
+    void requestCurrentProviderRefresh(providerId, true).then(() => {
+      if (pageStates.get(page.id) !== page || !page.selections.has(composerId) || stopped) return;
+      page.completedRefreshes.set(composerId, Math.max(token, page.completedRefreshes.get(composerId) || 0));
+      requestTargetSync({ audit: true });
+    });
+  }
+}
+
 async function syncTargets({ audit = true } = {}) {
   const allTargets = await listCdpTargets(args.port);
   const targets = allTargets.filter(target => isCodexTargetCandidate(target) && target.webSocketDebuggerUrl);
+  const targetIds = new Set(targets.map(target => target.id));
+  const targetIdentityChanged = targetIds.size !== mountedTargetIds.size
+    || [...targetIds].some(id => !mountedTargetIds.has(id));
+  for (const id of pageStates.keys()) {
+    if (!targetIds.has(id)) releasePage(id);
+  }
+  recentRequestInterest.retain(targetIds);
+  let recentChanged = false;
+  for (const page of pageStates.values()) {
+    if (!recentRequestInterest.has(page.id)) recentChanged = cancelRecentRequestsRefresh(page) || recentChanged;
+  }
+
   if (targets.length === 0) {
     mountedPages = 0;
     mountedTargetIds = new Set();
-    recentRequestInterest.clear();
-    cancelRecentRequestsRefresh();
+    scheduleCurrentProviderRefresh();
     throw new Error('没有找到 Codex 主页面');
   }
 
-  const targetActions = targets.map(target => ({ target, actions: decodePageActionQueue(target.title) }));
-  const markedActions = targetActions.filter(item => item.actions.length > 0);
-  const targetIds = new Set(targets.map(target => target.id));
-  if (!recentRequestInterest.retain(targetIds)) cancelRecentRequestsRefresh();
-  const targetSignature = [...targetIds].sort().join('|');
-  const targetIdentityChanged = targetIds.size !== mountedTargetIds.size
-    || [...targetIds].some(id => !mountedTargetIds.has(id));
-  const shouldInstall = audit || targetIdentityChanged || markedActions.length > 0;
+  const markedActions = targets.map(target => ({ target, actions: decodePageActionQueue(target.title) }))
+    .filter(item => item.actions.length > 0);
+  const acknowledgements = await settleTargetOperations(markedActions,
+    ({ target }) => acknowledgePageAction(target, target.title, UPDATE_GLOBAL));
+  const acknowledgementFailure = acknowledgements.find(result => result.status === 'rejected');
+  let actionAccepted = false;
+  markedActions.forEach(({ target, actions }, index) => {
+    const result = acknowledgements[index];
+    if (result.status !== 'fulfilled' || !result.value) return;
+    const snapshot = result.value.pageState;
+    recentChanged = acceptPageState(target.id, snapshot) || recentChanged;
+    const accepted = actions.filter(action => acceptAction(action, target.id));
+    actionAccepted ||= accepted.length > 0;
+    for (const action of accepted) {
+      if (action.action === 'refresh' && snapshot) refreshPageBalances(pageStates.get(target.id), snapshot.refreshes);
+      if (action.action === 'open-hub') openHubFromAction();
+    }
+  });
+  if (actionAccepted) targetInstallBackoff.reset();
+  if (markedActions.length) scheduleCurrentProviderRefresh();
 
-  if (!shouldInstall) {
+  const footerRevision = hubService.revision;
+  const cacheChangedForAction = actionAccepted && footerRevision !== lastFooterRevision;
+  if (!audit && !targetIdentityChanged && !recentChanged && !cacheChangedForAction) {
     mountedPages = targets.length;
+    if (acknowledgementFailure) throw acknowledgementFailure.reason;
+    if (actionAccepted) {
+      footerSnapshot();
+      writeStatus();
+    }
     return { installed: false, deferred: false };
   }
+
+  const targetSignature = [...targetIds].sort().join('|');
   if (markedActions.length === 0 && !targetInstallBackoff.isReady(targetSignature)) {
-    targetAuditPending = true;
     return { installed: false, deferred: true };
   }
-  if (markedActions.length > 0) {
-    const acknowledgements = await settleTargetOperations(
-      markedActions,
-      ({ target }) => acknowledgePageAction(target, target.title),
-    );
-    const failures = acknowledgements.filter(result => result.status === 'rejected');
-    let refreshRequested = false;
-    let recentRequestsRequested = false;
-    let actionAccepted = false;
-    // Read committed selection before dispatching a queued refresh/open action.
-    // Only a signal travels in the title; provider identifiers stay out of it.
-    for (let index = 0; index < markedActions.length; index += 1) {
-      if (acknowledgements[index]?.status !== 'fulfilled' || acknowledgements[index].value !== true) continue;
-      const item = markedActions[index];
-      if (repository.getAggregation() || item.actions.some(action => action.action === 'selection-change')) {
-        const selection = await readTargetSelection(item.target, UPDATE_GLOBAL);
-        refreshRequested = acceptSelection(selection) || refreshRequested;
-      }
-    }
-    markedActions.forEach((item, index) => {
-      if (acknowledgements[index]?.status !== 'fulfilled' || acknowledgements[index].value !== true) return;
-      for (const action of item.actions) {
-        if (!acceptAction(action, item.target.id)) continue;
-        actionAccepted = true;
-        if (action.action === 'refresh') {
-          refreshRequested = true;
-          requestCurrentProviderRefresh(true, true);
-        }
-        if (action.action === 'refresh-requests' || action.action === 'requests-open') {
-          recentRequestInterest.open(item.target.id);
-          recentRequestsRequested = true;
-          requestRecentRequestsRefresh();
-        }
-        if (action.action === 'requests-close') {
-          recentRequestInterest.close(item.target.id);
-          if (!recentRequestInterest.active()) cancelRecentRequestsRefresh();
-        }
-        if (action.action === 'open-hub') openHubFromAction();
-      }
+
+  const commonPayload = footerSnapshot();
+  const results = await settleTargetOperations(targets, target => {
+    const page = pageStates.get(target.id);
+    return installTargetOnce(target, {
+      globalName: UPDATE_GLOBAL,
+      injectorVersion: INJECTOR_VERSION,
+      injectorScript,
+      payload: {
+        ...commonPayload,
+        recentRequests: page?.recent?.payload || null,
+        completedRefreshes: page ? [...page.completedRefreshes] : [],
+      },
     });
-    mountedPages = targets.length;
-    if (actionAccepted) targetInstallBackoff.reset();
-    if (failures.length) throw failures[0].reason;
-    return {
-      installed: false,
-      deferred: !refreshRequested && !recentRequestsRequested && actionAccepted && (audit || targetIdentityChanged),
-    };
-  }
-
-  if (currentProviderQueryActive && !repository.getAggregation()) return { installed: false, deferred: audit || targetIdentityChanged };
-
-  const installTargets = targets.map(target => ({ target }));
-  const results = await settleTargetOperations(installTargets, ({ target }) => installTargetOnce(target, {
-    globalName: UPDATE_GLOBAL,
-    injectorVersion: INJECTOR_VERSION,
-    injectorScript,
-    payload: displayPayload(),
-  }));
+  });
   const failures = results.filter(result => result.status === 'rejected');
   mountedPages = results.length - failures.length;
-  mountedTargetIds = new Set(
-    installTargets
-      .filter((_item, index) => results[index]?.status === 'fulfilled')
-      .map(item => item.target.id),
-  );
+  mountedTargetIds = new Set();
   lastInjectorAuditAt = Date.now();
-  for (let index = 0; index < installTargets.length; index += 1) {
-    if (results[index]?.status !== 'fulfilled' || (!results[index].value.injected && selectedModel)) continue;
-    acceptSelection(await readTargetSelection(installTargets[index].target, UPDATE_GLOBAL));
-  }
+  results.forEach((result, index) => {
+    if (result.status !== 'fulfilled') return;
+    const { id } = targets[index];
+    mountedTargetIds.add(id);
+    if (acceptPageState(id, result.value.pageState)) requestTargetSync({ audit: true });
+  });
+  scheduleCurrentProviderRefresh();
   if (failures.length) {
     targetInstallBackoff.fail(targetSignature);
     targetAuditPending = true;
     throw failures[0].reason;
   }
+  lastFooterRevision = footerRevision;
   targetInstallBackoff.reset();
+  if (acknowledgementFailure) throw acknowledgementFailure.reason;
+  writeStatus();
   return { installed: true, deferred: false };
 }
 
@@ -923,7 +758,13 @@ function requestTargetSync({ audit = false } = {}) {
 
 function syncHubProviders() {
   try {
-    return { succeeded: true, changed: hubService.syncProviders().changed, error: null };
+    const synced = hubService.syncProviders();
+    const nextRoutes = repository.getAggregation()?.routes || null;
+    const nextDefault = repository.getCurrent();
+    const changed = synced.changed || nextRoutes !== routes || nextDefault !== defaultProvider;
+    routes = nextRoutes;
+    defaultProvider = nextDefault;
+    return { succeeded: true, changed, error: null };
   } catch (error) {
     return { succeeded: false, changed: false, error };
   }
@@ -963,11 +804,9 @@ function startDatabaseWatcher() {
       }
       databaseChangeToken = nextDatabaseChangeToken;
       lastDatabaseAuditAt = Date.now();
-      acceptSelection({ model: selectedModel, conversationId: selectedConversationId });
-      const recentRequestsChanged = recentRequestInterest.active() ? syncRecentRequests() : false;
-      if (shouldRefreshRemoteRecentRequests()) scheduleRemoteRecentRequestsRefresh();
-      if (syncResult.changed) requestCurrentProviderRefresh(false, true);
-      else if (recentRequestsChanged) requestTargetSync({ audit: true });
+      const recentRequestsChanged = syncRecentRequestsAfterDatabaseChange();
+      if (syncResult.changed) scheduleCurrentProviderRefresh();
+      if (syncResult.changed || recentRequestsChanged) requestTargetSync({ audit: true });
     }, DATABASE_WATCH_DEBOUNCE_MS);
   };
   try {
@@ -1023,7 +862,7 @@ function nextMaintenanceDelay() {
   return Math.min(
     databaseWatcher ? until(lastDatabaseAuditAt, DATABASE_AUDIT_MS) : WATCHER_RETRY_MS,
     controlWatcher ? injectorAuditDelay : WATCHER_RETRY_MS,
-    PAGE_ACTION_POLL_MS,
+    routes ? AGGREGATION_PAGE_ACTION_POLL_MS : PAGE_ACTION_POLL_MS,
     injectorAuditDelay,
     until(lastStatusWriteAt, STATUS_HEARTBEAT_MS),
   );
@@ -1034,11 +873,13 @@ async function loop() {
   if (!hubReady && /\bEADDRINUSE\b/i.test(String(lastHubError || ''))) {
     throw new Error('Balance Hub 端口已被占用；拒绝启动第二个插件宿主');
   }
+  const initialProviders = syncHubProviders();
+  if (!initialProviders.succeeded) databaseChangeToken = null;
   await requestTargetSync({ audit: true });
   startDatabaseWatcher();
   startControlWatcher();
   writeStatus({ connectedPages: mountedPages, connectionError: lastConnectionError });
-  requestCurrentProviderRefresh(false, true);
+  scheduleCurrentProviderRefresh();
   while (!stopped) {
     await waitForFallbackPoll(nextMaintenanceDelay());
     if (stopped) break;
@@ -1053,10 +894,8 @@ async function loop() {
         if (syncResult.succeeded) {
           databaseChangeToken = currentDatabaseChangeToken;
           lastDatabaseAuditAt = now;
-          acceptSelection({ model: selectedModel, conversationId: selectedConversationId });
           providersChanged = syncResult.changed;
-          recentRequestsChanged = recentRequestInterest.active() ? syncRecentRequests() : false;
-          if (shouldRefreshRemoteRecentRequests()) scheduleRemoteRecentRequestsRefresh();
+          recentRequestsChanged = syncRecentRequestsAfterDatabaseChange();
         } else {
           lastDatabaseAuditAt = now - DATABASE_AUDIT_MS + WATCHER_RETRY_MS;
           writeStatus({ error: safeMessage(syncResult.error) });
@@ -1068,9 +907,9 @@ async function loop() {
     startDatabaseWatcher();
     startControlWatcher();
     const auditDue = now - lastInjectorAuditAt >= INJECTOR_AUDIT_MS;
+    if (providersChanged) scheduleCurrentProviderRefresh();
     await Promise.allSettled([
       ensureHubServer(),
-      providersChanged ? requestCurrentProviderRefresh(false, true) : Promise.resolve(),
       requestTargetSync({ audit: auditDue || providersChanged || recentRequestsChanged }),
     ]);
     if (Date.now() - lastStatusWriteAt >= STATUS_HEARTBEAT_MS) {
@@ -1100,7 +939,7 @@ function shutdown(reason = null) {
   ]);
   browserBroker.close();
   if (databaseWatchTimer) clearTimeout(databaseWatchTimer);
-  cancelRecentRequestsRefresh();
+  for (const id of pageStates.keys()) releasePage(id);
   if (currentProviderRefreshTimer) clearTimeout(currentProviderRefreshTimer);
   repository.close();
   try { fs.rmSync(pidPath, { force: true }); } catch {}

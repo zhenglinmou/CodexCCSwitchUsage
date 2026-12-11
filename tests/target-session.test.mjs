@@ -131,9 +131,9 @@ test('page-action acknowledgement is isolated from payload updates and preserves
     return false;
   };
 
-  const acknowledged = await acknowledgePageAction({ webSocketDebuggerUrl: 'ws://main' }, 'Codex\u2063\u2063old-marker', async () => client);
+  const acknowledged = await acknowledgePageAction({ webSocketDebuggerUrl: 'ws://main' }, 'Codex\u2063\u2063old-marker', '__TEST__', async () => client);
 
-  assert.equal(acknowledged, false, 'a replaced title must not be acknowledged as the older action');
+  assert.equal(acknowledged, null, 'a replaced title must not be acknowledged as the older action');
   assert.equal(client.closed, true);
   assert.equal(client.expressions.length, 2);
   assert.match(client.expressions[1], /document\.title !==/);

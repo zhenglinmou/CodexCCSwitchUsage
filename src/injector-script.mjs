@@ -1,4 +1,5 @@
 import { enqueuePageActionTitle, PAGE_ACTION_SENTINEL } from './page-action-channel.mjs';
+import { resolveComposerProviderId } from './host-scheduling.mjs';
 
 export function findUsageTooltipTarget(target) {
   if (!target?.closest || target.closest('.refresh,.hub-trigger,.hub-open')) return null;
@@ -322,7 +323,8 @@ export { PAGE_ACTION_SENTINEL };
 // and can be identical across suppliers; no message or editor content is read.
 export function readComposerModelSelection(footer) {
   const trigger = footer?.querySelector?.('[data-codex-intelligence-trigger="true"], [data-composer-navigation-target="reasoning"]');
-  if (!trigger) return { model: '', conversationId: '' };
+  if (!trigger || trigger.getAttribute?.('aria-busy') === 'true'
+    || trigger.getAttribute?.('aria-label') === 'Loading model…') return { model: '', conversationId: '' };
   const valid = (value, maximum) => typeof value === 'string' && value.length <= maximum
     && !/[\u0000-\u0020\u007f]/.test(value) ? value : '';
   let model = valid(trigger.getAttribute?.('data-selected-model'), 256)
@@ -345,9 +347,9 @@ export function readComposerModelSelection(footer) {
   return { model, conversationId };
 }
 
-export const INJECTOR_VERSION = 107;
+export const INJECTOR_VERSION = 109;
 
-function installCodexUsageExtension(findUsageTooltipTarget, isUsageTooltipBoundaryCrossing, getUsageFreshness, formatUsageAge, formatRequestTime, calculatePopoverPlacement, selectResponsiveUsageMode, calculateResponsiveMeasurements, calculateExpandedNativeTriggerMaxWidth, stabilizeResponsiveUsageMode, findMutationObserverTarget, classifyComposerMutations, createInjectorEventController, updateElementAttribute, findComposerSurface, findSharedComposerControls, findSharedLaneControls, measureSharedUsageLane, isComposerFooterCandidate, isNativeFlowCacheValid, resolveNativeFlowPlacement, readComposerModelSelection, enqueuePageActionTitle, pageActionSentinel, version) {
+function installCodexUsageExtension(findUsageTooltipTarget, isUsageTooltipBoundaryCrossing, getUsageFreshness, formatUsageAge, formatRequestTime, calculatePopoverPlacement, selectResponsiveUsageMode, calculateResponsiveMeasurements, calculateExpandedNativeTriggerMaxWidth, stabilizeResponsiveUsageMode, findMutationObserverTarget, classifyComposerMutations, createInjectorEventController, updateElementAttribute, findComposerSurface, findSharedComposerControls, findSharedLaneControls, measureSharedUsageLane, isComposerFooterCandidate, isNativeFlowCacheValid, resolveNativeFlowPlacement, readComposerModelSelection, resolveComposerProviderId, enqueuePageActionTitle, pageActionSentinel, version) {
   const VERSION = version;
   const GLOBAL = '__CODEX_CCSWITCH_USAGE__';
   const ROOT_ID = 'codex-ccswitch-usage-root';
@@ -373,7 +375,11 @@ function installCodexUsageExtension(findUsageTooltipTarget, isUsageTooltipBounda
     existing.composerVisibilityObserver?.disconnect();
     existing.sharedControlsObserver?.disconnect();
     existing.selectionObserver?.disconnect();
+    existing.titleObserver?.disconnect();
+    if (existing.selectionFrame) cancelAnimationFrame(existing.selectionFrame);
+    if (existing.primary) clearTimeout(existing.primary.refreshTimer);
     for (const mirror of existing.mirrors || []) {
+      clearTimeout(mirror.refreshTimer);
       removeUsageRoot(mirror.root);
     }
     for (const timer of existing.layoutTimers || []) clearTimeout(timer);
@@ -399,7 +405,16 @@ function installCodexUsageExtension(findUsageTooltipTarget, isUsageTooltipBounda
 
   const state = {
     version: VERSION,
+    epoch: `${Date.now()}-${Math.random().toString(36).slice(2)}`,
     payload: null,
+    routes: null,
+    defaultProviderId: '',
+    balances: new Map(),
+    recentRequests: null,
+    pendingRefreshes: new Map(),
+    pageActionMarker: '',
+    titleObserver: null,
+    primary: null,
     root: null,
     shadow: null,
     footer: null,
@@ -424,8 +439,6 @@ function installCodexUsageExtension(findUsageTooltipTarget, isUsageTooltipBounda
     popoverOpen: false,
     popoverMode: '',
     popoverTrigger: null,
-    loading: false,
-    refreshLoadingTimer: 0,
     requestRefreshToken: 0,
     requestLoading: false,
     requestLoadingTimer: 0,
@@ -436,22 +449,29 @@ function installCodexUsageExtension(findUsageTooltipTarget, isUsageTooltipBounda
     mirrors: [],
     nextRootId: 1,
     popoverAnchor: null,
+    popoverProviderId: '',
     tooltipAnchor: null,
     tooltipTimer: 0,
     popoverPayload: null,
+    popoverBalanceView: null,
     recentRequestsPayload: null,
+    recentRequestsLoadingRendered: false,
     recentRequestsAgeMinute: -1,
     eventController,
     usageStyleSheet: null,
-    __codexUsageView: null,
     resizeSettleTimer: 0,
     nativeTriggerSettleTimer: 0,
     popoverPositionFrame: 0,
     rootResizeSizes: new WeakMap(),
-    selection: null,
     selectionObserver: null,
-    selectionTrigger: null,
+    selectionTriggers: [],
+    selectionFrame: 0,
   };
+
+  const loadingBalance = { status: 'loading', providerName: 'CCSwitch', message: '读取中…' };
+  const missingSelection = { status: 'loading', providerName: '聚合模式', message: '正在识别当前对话供应商…' };
+  const unknownSelection = { status: 'error', providerName: '聚合模式', message: '当前模型未匹配到聚合供应商' };
+  const noProvider = { status: 'error', providerName: 'CCSwitch', message: '没有找到当前 Codex 供应商' };
 
   const numberFormatter = new Intl.NumberFormat(undefined, {
     maximumFractionDigits: 2,
@@ -627,12 +647,14 @@ function installCodexUsageExtension(findUsageTooltipTarget, isUsageTooltipBounda
     shadow.appendChild(content);
     state.root = root;
     state.shadow = shadow;
+    state.primary = { root, shadow };
     return root;
   }
 
   function createMirror(footer) {
     const root = document.createElement('div');
-    root.id = `${ROOT_ID}-${state.nextRootId++}`;
+    const id = state.nextRootId++;
+    root.id = `${ROOT_ID}-${id}`;
     root.dataset.codexUsageRoot = 'mirror';
     root.style.cssText = 'display:block;position:absolute;left:0;top:0;min-width:0;height:28px;overflow:hidden;pointer-events:auto;z-index:2;';
     const shadow = root.attachShadow({ mode: 'open' });
@@ -640,7 +662,7 @@ function installCodexUsageExtension(findUsageTooltipTarget, isUsageTooltipBounda
     const content = document.createElement('div');
     content.id = 'content';
     shadow.appendChild(content);
-    const mirror = { footer, root, shadow };
+    const mirror = { id, footer, root, shadow };
     state.mirrors.push(mirror);
     return mirror;
   }
@@ -651,10 +673,12 @@ function installCodexUsageExtension(findUsageTooltipTarget, isUsageTooltipBounda
   }
 
   function removeMirror(mirror) {
+    if (state.popoverAnchor === mirror) closePopover(false, false);
+    clearComposerRefresh(mirror);
+    state.pendingRefreshes.delete(mirror.id);
     releaseNativeTriggerConstraint(mirror.root);
     removeUsageRoot(mirror.root);
     state.mirrors = state.mirrors.filter(item => item !== mirror);
-    if (state.popoverAnchor === mirror) state.popoverAnchor = null;
     if (state.tooltipAnchor === mirror) hideUsageTooltip();
   }
 
@@ -929,42 +953,79 @@ function installCodexUsageExtension(findUsageTooltipTarget, isUsageTooltipBounda
 
   function publishPageAction(action) {
     state.actionToken += 1;
-    document.title = enqueuePageActionTitle(document.title, {
+    const title = document.title;
+    const markerIndex = title.lastIndexOf(pageActionSentinel);
+    const baseTitle = markerIndex < 0 ? title : title.slice(0, markerIndex);
+    const pendingTitle = state.pageActionMarker ? baseTitle + state.pageActionMarker : title;
+    document.title = enqueuePageActionTitle(pendingTitle, {
       action,
       token: state.actionToken,
       requestedAt: Date.now(),
     }, pageActionSentinel);
+    const nextMarkerIndex = document.title.lastIndexOf(pageActionSentinel);
+    state.pageActionMarker = nextMarkerIndex < 0 ? '' : document.title.slice(nextMarkerIndex);
+  }
+
+  function composerInstances() {
+    return state.primary ? [state.primary, ...state.mirrors] : state.mirrors;
   }
 
   function syncSelection() {
-    const trigger = state.footer?.querySelector(NATIVE_MODEL_TRIGGER_SELECTOR);
-    if (trigger !== state.selectionTrigger) {
-      state.selectionObserver?.disconnect();
-      state.selectionTrigger = trigger;
-      if (trigger) {
-        state.selectionObserver ||= new MutationObserver(() => {
-          if (syncSelection()) render();
-        });
+    const instances = composerInstances().filter(instance => instance.root.isConnected);
+    const triggers = instances.map(({ footer }) => footer?.querySelector(NATIVE_MODEL_TRIGGER_SELECTOR)).filter(Boolean);
+    let changed = false;
+    if (triggers.length !== state.selectionTriggers.length
+      || triggers.some((trigger, index) => trigger !== state.selectionTriggers[index])) {
+      changed = true;
+      state.selectionObserver.disconnect();
+      state.selectionTriggers = triggers;
+      for (const trigger of triggers) {
         state.selectionObserver.observe(trigger, {
           childList: true, characterData: true, subtree: true, attributes: true,
-          attributeFilter: ['data-selected-model', 'data-model-slug'],
+          attributeFilter: ['data-selected-model', 'data-model-slug', 'aria-busy', 'aria-label'],
         });
       }
     }
-    const selection = readComposerModelSelection(state.footer);
-    if (selection.model === state.selection?.model
-      && selection.conversationId === state.selection?.conversationId) return false;
-    state.selection = selection;
-    if (state.payload?.aggregationEnabled !== false) publishPageAction('selection-change');
-    if (state.payload?.aggregationEnabled && state.payload.selectionModel !== selection.model) {
-      state.payload = {
-        status: 'loading', providerName: '聚合模式', message: '切换供应商…',
-        aggregationEnabled: true, selectionModel: selection.model, recentRequests: [],
-      };
-      state.requestLoading = false;
-      return true;
+    for (const instance of instances) {
+      const selection = readComposerModelSelection(instance.footer);
+      if (selection.model === instance.selection?.model
+        && selection.conversationId === instance.selection?.conversationId) continue;
+      instance.selection = selection;
+      changed = true;
     }
-    return false;
+    if (changed && state.routes) publishPageAction('selection-change');
+    return changed;
+  }
+
+  function scheduleSelectionProbe() {
+    if (!state.routes || state.selectionFrame) return;
+    const deadline = performance.now() + 200;
+    const check = () => {
+      state.selectionFrame = 0;
+      if (syncSelection()) render(null, false);
+      if (performance.now() < deadline) state.selectionFrame = requestAnimationFrame(check);
+    };
+    state.selectionFrame = requestAnimationFrame(check);
+  }
+
+  function composerBalance(instance) {
+    const model = instance?.selection?.model || '';
+    const id = resolveComposerProviderId(model, state.routes, state.defaultProviderId);
+    return state.balances.get(id) || (state.routes
+      ? (model ? unknownSelection : missingSelection)
+      : state.payload ? noProvider : loadingBalance);
+  }
+
+  function popoverBalance() {
+    const anchor = state.popoverAnchor || state.primary;
+    const balance = composerBalance(anchor);
+    const recent = state.recentRequests;
+    if (state.popoverMode !== 'requests' || !recent || recent.composerId !== anchor?.id
+      || recent.token !== state.requestRefreshToken || recent.providerId !== (balance.providerId || '')) return balance;
+    if (state.popoverBalanceView?.balance === balance && state.popoverBalanceView.recent === recent) return state.popoverBalanceView.value;
+    const value = { ...balance, ...recent };
+    state.popoverBalanceView = { balance, recent, value };
+    return value;
   }
 
   function focusPopover() {
@@ -996,6 +1057,9 @@ function installCodexUsageExtension(findUsageTooltipTarget, isUsageTooltipBounda
     state.popoverOpen = false;
     state.popoverMode = '';
     state.popoverTrigger = null;
+    state.popoverAnchor = null;
+    state.popoverProviderId = '';
+    clearRequestLoading();
     if (closingRequests) publishPageAction('requests-close');
     if (renderNow) render();
     else syncPopoverVisibility();
@@ -1028,6 +1092,7 @@ function installCodexUsageExtension(findUsageTooltipTarget, isUsageTooltipBounda
 
   function requestRecentRequests(instance) {
     hideUsageTooltip();
+    state.popoverProviderId = composerBalance(instance).providerId || '';
     state.requestRefreshToken += 1;
     publishPageAction('requests-open');
     state.requestLoading = true;
@@ -1043,29 +1108,44 @@ function installCodexUsageExtension(findUsageTooltipTarget, isUsageTooltipBounda
     render(null, false);
   }
 
+  function clearRequestLoading() {
+    state.requestLoading = false;
+    clearTimeout(state.requestLoadingTimer);
+    state.requestLoadingTimer = 0;
+  }
+
+  function clearComposerRefresh(instance) {
+    clearTimeout(instance.refreshTimer);
+    instance.refreshTimer = 0;
+    instance.refreshRequest = null;
+  }
+
   function requestRefresh(instance, togglePopover = false) {
+    if (!instance?.root?.isConnected) return;
     hideUsageTooltip();
-    const closingRequests = state.popoverOpen && state.popoverMode === 'requests';
+    if (state.popoverOpen && state.popoverMode === 'requests') closePopover(false, false);
+    syncSelection();
     state.refreshToken += 1;
     state.refreshRequestedAt = Date.now();
-    publishPageAction('refresh');
-    state.loading = true;
-    if (state.refreshLoadingTimer) clearTimeout(state.refreshLoadingTimer);
-    const refreshToken = state.refreshToken;
-    state.refreshLoadingTimer = setTimeout(() => {
-      if (state.refreshToken !== refreshToken) return;
-      state.refreshLoadingTimer = 0;
-      state.loading = false;
-      render(null, false);
-    }, REFRESH_LOADING_TIMEOUT_MS);
-    if (instance?.root?.isConnected) state.popoverAnchor = instance;
+    clearComposerRefresh(instance);
+    const providerId = composerBalance(instance).providerId;
+    if (providerId) {
+      const request = { composerId: instance.id, model: instance.selection?.model || '', token: state.refreshToken };
+      state.pendingRefreshes.set(instance.id, request);
+      instance.refreshRequest = { token: request.token, providerId };
+      instance.refreshTimer = setTimeout(() => {
+        clearComposerRefresh(instance);
+        render(null, false);
+      }, REFRESH_LOADING_TIMEOUT_MS);
+      publishPageAction('refresh');
+    }
     if (togglePopover) {
-      const samePopover = state.popoverOpen && state.popoverMode === 'balance';
+      const samePopover = state.popoverOpen && state.popoverMode === 'balance' && state.popoverAnchor === instance;
       state.popoverOpen = !samePopover;
       state.popoverMode = state.popoverOpen ? 'balance' : '';
-      state.popoverTrigger = state.popoverOpen ? (instance?.root?.__codexUsageRefreshButton || null) : null;
+      state.popoverAnchor = state.popoverOpen ? instance : null;
+      state.popoverTrigger = state.popoverOpen ? (instance.root.__codexUsageRefreshButton || null) : null;
     }
-    if (closingRequests) publishPageAction('requests-close');
     render(null, togglePopover);
     if (togglePopover && state.popoverOpen) focusPopover();
   }
@@ -1175,7 +1255,9 @@ function installCodexUsageExtension(findUsageTooltipTarget, isUsageTooltipBounda
   function buildUsageElements(payload, balanceLevel) {
     const elements = [];
     if (payload.status !== 'ok') {
-      elements.push(dynamicElement('span', 'message', payload.message || (payload.status === 'unsupported' ? '未配置用量' : '读取中…')));
+      const name = payload.providerDisplayName || payload.providerName;
+      const message = payload.message || (payload.status === 'unsupported' ? '未配置用量' : '读取中…');
+      elements.push(dynamicElement('span', 'message', payload.status === 'loading' && payload.providerId ? `${name} · ${message}` : message));
       return elements;
     }
     const used = formatNumber(payload.used);
@@ -1211,28 +1293,40 @@ function installCodexUsageExtension(findUsageTooltipTarget, isUsageTooltipBounda
     return elements;
   }
 
-  function renderInstance(instance, payload, balanceLevel) {
-    if (!instance?.shadow || !instance.root?.isConnected) return;
+  function renderInstance(instance) {
+    if (!instance?.root.isConnected) return false;
+    const payload = composerBalance(instance);
+    let view = instance.__codexUsageView;
+    if (!view || view.payload !== payload) {
+      if (view?.payload.providerId !== payload.providerId && state.tooltipAnchor === instance) hideUsageTooltip();
+      const remainingPercent = payload.status === 'ok' && payload.total > 0 && payload.remaining != null
+        ? Math.max(0, Math.min(100, payload.remaining / payload.total * 100))
+        : null;
+      const balanceLevel = remainingPercent == null ? 'normal' : remainingPercent < 10 ? 'critical' : remainingPercent <= 20 ? 'warning' : 'normal';
+      view = { payload, balanceLevel, contentSignature: balancePayloadSignature(payload) };
+      instance.__codexUsageView = view;
+    }
+    if (instance.refreshRequest && instance.refreshRequest.providerId !== payload.providerId) clearComposerRefresh(instance);
     const usage = ensureUsageElement(instance);
-    const view = state.__codexUsageView;
     updateElementAttribute(usage, 'data-status', payload.status || 'loading');
     updateElementAttribute(usage, 'data-query-error', payload.queryError ? 'true' : 'false');
-    updateElementAttribute(usage, 'data-freshness', view.freshness);
-    updateElementAttribute(usage, 'data-balance-level', balanceLevel);
-    updateElementAttribute(usage, 'aria-label', view.title);
+    updateElementAttribute(usage, 'data-freshness', getUsageFreshness(payload));
+    updateElementAttribute(usage, 'data-balance-level', view.balanceLevel);
+    updateElementAttribute(usage, 'aria-label', usageTitle(payload));
     const refreshButton = usage.__codexUsageRefreshButton;
     const hubButton = usage.__codexUsageHubButton;
-    updateElementAttribute(refreshButton, 'data-loading', state.loading ? 'true' : null);
+    updateElementAttribute(refreshButton, 'data-loading', instance.refreshRequest ? 'true' : null);
     const ownsPopover = state.popoverAnchor?.root === instance.root;
     updateElementAttribute(hubButton, 'aria-expanded', ownsPopover && state.popoverOpen && state.popoverMode === 'requests' ? 'true' : 'false');
     updateElementAttribute(refreshButton, 'aria-expanded', ownsPopover && state.popoverOpen && state.popoverMode === 'balance' ? 'true' : 'false');
-    if (instance.root.__codexUsageContentSignature === view.contentSignature) return;
+    if (instance.root.__codexUsageContentSignature === view.contentSignature) return false;
     instance.root.__codexUsageMeasurements = null;
     for (const child of [...usage.children]) {
       if (child.dataset.usageDynamic === 'true') child.remove();
     }
-    for (const element of buildUsageElements(payload, balanceLevel)) usage.insertBefore(element, hubButton);
+    for (const element of buildUsageElements(payload, view.balanceLevel)) usage.insertBefore(element, hubButton);
     instance.root.__codexUsageContentSignature = view.contentSignature;
+    return true;
   }
 
   function renderPopoverRows(portal, payload) {
@@ -1256,7 +1350,9 @@ function installCodexUsageExtension(findUsageTooltipTarget, isUsageTooltipBounda
 
   function renderRecentRequests(portal, payload) {
     const ageMinute = Math.floor(Date.now() / 60_000);
-    if (state.recentRequestsPayload === payload && state.recentRequestsAgeMinute === ageMinute) return;
+    if (state.recentRequestsPayload === payload && state.recentRequestsAgeMinute === ageMinute
+      && state.recentRequestsLoadingRendered === state.requestLoading) return;
+    state.recentRequestsLoadingRendered = state.requestLoading;
     const list = portal.getElementById('recent-requests');
     const requests = Array.isArray(payload.recentRequests) ? payload.recentRequests.slice(0, 10) : [];
     if (requests.length === 0) {
@@ -1366,35 +1462,32 @@ function installCodexUsageExtension(findUsageTooltipTarget, isUsageTooltipBounda
       state.quotaResetTimer = setTimeout(() => {
         state.quotaResetTimer = 0;
         if (state.popoverOpen && state.popoverMode === 'requests' && state.popoverShadow) {
-          renderRequestQuota(state.popoverShadow, state.payload || {});
+          renderRequestQuota(state.popoverShadow, popoverBalance());
         }
       }, 60_000);
     }
   }
 
   function render(footers = null, shouldScheduleLayout = true) {
-    if (!state.shadow) return;
-    const payload = state.payload || { status: 'loading', providerName: '' };
-    let view = state.__codexUsageView;
-    if (!view || view.payload !== payload) {
-      let balanceLevel = 'normal';
-      if (payload.status === 'ok') {
-        const remainingPercent = payload.total > 0 && payload.remaining != null
-          ? Math.max(0, Math.min(100, payload.remaining / payload.total * 100))
-          : null;
-        balanceLevel = remainingPercent == null ? 'normal' : remainingPercent < 10 ? 'critical' : remainingPercent <= 20 ? 'warning' : 'normal';
-      }
-      view = { payload, balanceLevel, freshness: '', title: '', contentSignature: balancePayloadSignature(payload) };
-      state.__codexUsageView = view;
+    if (!state.shadow) return false;
+    if (footers) {
+      syncMirrors(footers);
+      if (syncSelection() && state.tooltipAnchor) hideUsageTooltip();
     }
-    view.freshness = getUsageFreshness(payload);
-    view.title = usageTitle(payload);
-
-    syncMirrors(footers);
-    renderInstance({ footer: state.footer, root: state.root, shadow: state.shadow }, payload, view.balanceLevel);
-    for (const mirror of state.mirrors) renderInstance(mirror, payload, view.balanceLevel);
+    if (state.popoverOpen && state.popoverMode === 'requests') {
+      const id = composerBalance(state.popoverAnchor).providerId || '';
+      if (id !== state.popoverProviderId) {
+        state.popoverProviderId = id;
+        state.requestRefreshToken += 1;
+        clearRequestLoading();
+        publishPageAction('requests-open');
+      }
+    }
+    let balanceChanged = false;
+    for (const instance of composerInstances()) balanceChanged = renderInstance(instance) || balanceChanged;
     const portal = state.popoverShadow || (state.popoverOpen ? ensurePopoverPortal() : null);
     if (portal) {
+      const payload = popoverBalance();
       const popover = portal.getElementById('popover');
       const popoverMode = state.popoverOpen
         ? (state.popoverMode || 'balance')
@@ -1413,7 +1506,7 @@ function installCodexUsageExtension(findUsageTooltipTarget, isUsageTooltipBounda
       const popoverRefreshButton = portal.getElementById('popover-refresh');
       const popoverLoading = popoverMode === 'requests'
         ? (state.requestLoading || payload.recentRequestsLoading === true)
-        : state.loading;
+        : Boolean(state.popoverAnchor?.refreshRequest);
       updateElementAttribute(popoverRefreshButton, 'data-loading', popoverLoading ? 'true' : null);
       updateElementAttribute(popoverRefreshButton, 'aria-busy', popoverLoading ? 'true' : null);
       updateElementAttribute(popoverRefreshButton, 'aria-label', popoverMode === 'requests' ? '刷新最近 10 条 Codex 调用' : '刷新 CCSwitch 用量');
@@ -1421,7 +1514,8 @@ function installCodexUsageExtension(findUsageTooltipTarget, isUsageTooltipBounda
       renderRequestQuota(portal, payload);
       renderRecentRequests(portal, payload);
     }
-    if (shouldScheduleLayout) scheduleLayout();
+    if (shouldScheduleLayout || (!footers && balanceChanged)) scheduleLayout();
+    return balanceChanged;
   }
 
   function findRightToolbar(right) {
@@ -1888,16 +1982,17 @@ function installCodexUsageExtension(findUsageTooltipTarget, isUsageTooltipBounda
 
   function resetTransientUiForMissingComposer() {
     hideUsageTooltip();
-    cancelPopoverPositionBurst();
-    if (state.quotaResetTimer) clearTimeout(state.quotaResetTimer);
-    state.quotaResetTimer = 0;
-    state.popoverOpen = false;
-    state.popoverMode = '';
-    state.popoverTrigger = null;
-    state.popoverAnchor = null;
-    const popover = state.popoverShadow?.getElementById('popover');
-    popover?.classList.remove('open');
-    updateElementAttribute(popover, 'aria-hidden', 'true');
+    closePopover(false, false);
+    for (const mirror of [...state.mirrors]) removeMirror(mirror);
+    if (state.primary) {
+      clearComposerRefresh(state.primary);
+      state.pendingRefreshes.delete(state.primary.id);
+      state.primary.footer = null;
+    }
+    if (state.root) releaseNativeTriggerConstraint(state.root);
+    removeUsageRoot(state.root);
+    state.footer = null;
+    syncSelection();
   }
 
   function mount(forceScan = false, deferLayout = true) {
@@ -1919,9 +2014,16 @@ function installCodexUsageExtension(findUsageTooltipTarget, isUsageTooltipBounda
       invalidateResponsiveDirections();
     }
     const root = state.root || createRoot();
+    if (state.primary.footer !== footer) {
+      if (state.popoverAnchor === state.primary) closePopover(false, false);
+      clearComposerRefresh(state.primary);
+      state.pendingRefreshes.delete(state.primary.id);
+      state.primary.id = state.nextRootId++;
+      state.primary.footer = footer;
+      state.primary.selection = null;
+    }
     placeInNativeFlow(root, parts);
     state.footer = footer;
-    syncSelection();
     observeRelevantMutations();
     render(footers, deferLayout);
     return true;
@@ -1983,14 +2085,13 @@ function installCodexUsageExtension(findUsageTooltipTarget, isUsageTooltipBounda
 
   function maintainComposer() {
     if (document.visibilityState !== 'visible') return;
+    // Cover commits that reuse the picker DOM and leave its label unchanged.
+    if (syncSelection()) render(null, false);
     if (!hasVisibleComposerMount() || !state.root.__codexUsageElement) {
       // Keep the check idle on surfaces with no visible input.
       if ([...document.querySelectorAll(COMPOSER_EDITOR_SELECTOR)].some(isComposerVisible)) scheduleComposerSync();
       return;
     }
-    // The complete model can change while its short label stays identical.
-    // Reuse the existing health tick; this reads props without any geometry.
-    if (syncSelection()) render();
     // Control positions can change without a resize or a footer mutation.
     // Recheck collapsed lanes so a missed transition cannot leave the UI hidden.
     for (const root of [state.root, ...state.mirrors.map(mirror => mirror.root)]) {
@@ -1999,23 +2100,20 @@ function installCodexUsageExtension(findUsageTooltipTarget, isUsageTooltipBounda
   }
 
   state.update = payload => {
-    syncSelection();
-    if (payload?.aggregationEnabled && payload.selectionModel !== state.selection?.model) {
-      publishPageAction('selection-change');
-      return true;
-    }
-    const balanceChanged = balancePayloadSignature(state.payload) !== balancePayloadSignature(payload);
     state.payload = payload;
-    state.loading = false;
-    if (state.refreshLoadingTimer) clearTimeout(state.refreshLoadingTimer);
-    state.refreshLoadingTimer = 0;
-    if (payload?.recentRequestsLoading !== true) {
-      state.requestLoading = false;
-      if (state.requestLoadingTimer) clearTimeout(state.requestLoadingTimer);
-      state.requestLoadingTimer = 0;
+    state.routes = payload.routes ? new Map(payload.routes) : null;
+    state.defaultProviderId = payload.defaultProviderId;
+    state.balances = new Map(payload.balances);
+    state.recentRequests = payload.recentRequests;
+    syncSelection();
+    const completed = new Map(payload.completedRefreshes);
+    for (const instance of composerInstances()) {
+      if (instance.refreshRequest && completed.get(instance.id) === instance.refreshRequest.token) clearComposerRefresh(instance);
     }
+    const requests = popoverBalance();
+    if (requests.token === state.requestRefreshToken && requests.recentRequestsLoading !== true) clearRequestLoading();
     if (hasVisibleComposerMount()) {
-      render(null, balanceChanged);
+      const balanceChanged = render(null, false);
       if (state.popoverOpen && !balanceChanged) positionPopover();
     } else {
       mount();
@@ -2023,19 +2121,30 @@ function installCodexUsageExtension(findUsageTooltipTarget, isUsageTooltipBounda
     return true;
   };
   state.mount = mount;
-  state.getSelection = () => { syncSelection(); return state.selection; };
+  state.getSelection = () => readComposerModelSelection(state.footer);
+  state.getPageState = (acknowledge = false) => {
+    const selections = composerInstances().filter(instance => isComposerVisible(instance.footer) && instance.root.isConnected)
+      .map(({ id, footer }) => ({ composerId: id, model: readComposerModelSelection(footer).model }));
+    const anchor = state.popoverOpen && state.popoverMode === 'requests'
+      ? selections.find(({ composerId }) => composerId === state.popoverAnchor?.id)
+      : null;
+    const refreshes = acknowledge ? [...state.pendingRefreshes.values()] : [];
+    if (acknowledge) {
+      state.pageActionMarker = '';
+      state.pendingRefreshes.clear();
+    }
+    return { epoch: state.epoch, selections, refreshes, requests: anchor ? { ...anchor, token: state.requestRefreshToken } : null };
+  };
   state.getRefreshToken = () => state.refreshToken;
   state.getRefreshRequest = () => ({ token: state.refreshToken, requestedAt: state.refreshRequestedAt });
   state.setPopoverOpen = open => {
-    const closingRequests = !open && state.popoverOpen && state.popoverMode === 'requests';
-    state.popoverOpen = Boolean(open);
-    state.popoverMode = state.popoverOpen ? (state.popoverMode || 'balance') : '';
-    if (!state.popoverOpen) {
-      state.popoverTrigger = null;
-      cancelPopoverPositionBurst();
+    if (!open) {
+      closePopover();
+      return false;
     }
-    if (closingRequests) publishPageAction('requests-close');
-    if (!state.popoverAnchor) state.popoverAnchor = { root: state.root, shadow: state.shadow };
+    state.popoverOpen = true;
+    state.popoverMode ||= 'balance';
+    state.popoverAnchor ||= state.primary;
     render();
     return state.popoverOpen;
   };
@@ -2089,12 +2198,25 @@ function installCodexUsageExtension(findUsageTooltipTarget, isUsageTooltipBounda
     // Place and size the usage bar in the same turn as the native composer.
     if (records.some(record => record.attributeName === ACTIVE_PAGE_ATTRIBUTE)) {
       recoverComposerNow(true);
+      scheduleSelectionProbe();
       return;
     }
     const mutationAction = classifyComposerMutations(records, state.footer, state.root);
     if (mutationAction === 'mount') recoverComposerNow();
   });
   observeRelevantMutations();
+  state.selectionObserver = new MutationObserver(() => {
+    if (syncSelection()) render(null, false);
+  });
+  state.titleObserver = new MutationObserver(() => {
+    // Navigating can replace the native title before the host reads the marker.
+    if (state.pageActionMarker && !document.title.endsWith(state.pageActionMarker)) {
+      const index = document.title.lastIndexOf(pageActionSentinel);
+      const title = index < 0 ? document.title : document.title.slice(0, index);
+      document.title = title + state.pageActionMarker;
+    }
+  });
+  if (document.head) state.titleObserver.observe(document.head, { childList: true, characterData: true, subtree: true });
   state.themeObserver = new MutationObserver(() => {
     invalidateResponsiveMeasurements();
   });
@@ -2118,6 +2240,10 @@ function installCodexUsageExtension(findUsageTooltipTarget, isUsageTooltipBounda
     if (!state.popoverOpen || insideUsage || path.includes(state.popoverRoot)) return;
     closePopover(false);
   }, { capture: true, signal: state.eventController.signal });
+  document.addEventListener('click', event => {
+    // A picker can commit a different provider and keep the same visible label.
+    if (event.target?.closest?.('[role="menuitem"],[role="menuitemradio"],[role="option"],[data-app-action-sidebar-thread-row],[aria-label="New chat"]')) scheduleSelectionProbe();
+  }, { capture: true, signal: state.eventController.signal });
   document.addEventListener('keydown', event => {
     const path = event.composedPath();
     const nativeModelInteraction = path.some(element => element?.matches?.(NATIVE_MODEL_TRIGGER_SELECTOR));
@@ -2132,6 +2258,8 @@ function installCodexUsageExtension(findUsageTooltipTarget, isUsageTooltipBounda
       scheduleLayout();
       scheduleNativeTriggerSettle();
     }
+    if (['Enter', ' '].includes(event.key)
+      && event.target?.closest?.('[role="menu"],[role="listbox"],[role="option"]')) scheduleSelectionProbe();
     if (event.key !== 'Escape' || !state.popoverOpen) return;
     closePopover(true);
   }, { signal: state.eventController.signal });
@@ -2146,6 +2274,7 @@ function installCodexUsageExtension(findUsageTooltipTarget, isUsageTooltipBounda
   window.addEventListener('focus', maintainComposer, { signal: state.eventController.signal });
   window.addEventListener('popstate', maintainComposer, { signal: state.eventController.signal });
   window.addEventListener('hashchange', maintainComposer, { signal: state.eventController.signal });
+  window.navigation?.addEventListener?.('navigate', scheduleSelectionProbe, { signal: state.eventController.signal });
   window.navigation?.addEventListener?.('navigatesuccess', maintainComposer, { signal: state.eventController.signal });
   document.addEventListener('visibilitychange', maintainComposer, { signal: state.eventController.signal });
   state.composerHealthTimer = setInterval(maintainComposer, COMPOSER_HEALTH_CHECK_MS);
@@ -2154,7 +2283,7 @@ function installCodexUsageExtension(findUsageTooltipTarget, isUsageTooltipBounda
 }
 
 export function buildInjectorScript() {
-  return `(${installCodexUsageExtension.toString()})(${findUsageTooltipTarget.toString()},${isUsageTooltipBoundaryCrossing.toString()},${getUsageFreshness.toString()},${formatUsageAge.toString()},${formatRequestTime.toString()},${calculatePopoverPlacement.toString()},${selectResponsiveUsageMode.toString()},${calculateResponsiveMeasurements.toString()},${calculateExpandedNativeTriggerMaxWidth.toString()},${stabilizeResponsiveUsageMode.toString()},${findMutationObserverTarget.toString()},${classifyComposerMutations.toString()},${createInjectorEventController.toString()},${updateElementAttribute.toString()},${findComposerSurface.toString()},${findSharedComposerControls.toString()},${findSharedLaneControls.toString()},${measureSharedUsageLane.toString()},${isComposerFooterCandidate.toString()},${isNativeFlowCacheValid.toString()},${resolveNativeFlowPlacement.toString()},${readComposerModelSelection.toString()},${enqueuePageActionTitle.toString()},${JSON.stringify(PAGE_ACTION_SENTINEL)},${INJECTOR_VERSION})`;
+  return `(${installCodexUsageExtension.toString()})(${findUsageTooltipTarget.toString()},${isUsageTooltipBoundaryCrossing.toString()},${getUsageFreshness.toString()},${formatUsageAge.toString()},${formatRequestTime.toString()},${calculatePopoverPlacement.toString()},${selectResponsiveUsageMode.toString()},${calculateResponsiveMeasurements.toString()},${calculateExpandedNativeTriggerMaxWidth.toString()},${stabilizeResponsiveUsageMode.toString()},${findMutationObserverTarget.toString()},${classifyComposerMutations.toString()},${createInjectorEventController.toString()},${updateElementAttribute.toString()},${findComposerSurface.toString()},${findSharedComposerControls.toString()},${findSharedLaneControls.toString()},${measureSharedUsageLane.toString()},${isComposerFooterCandidate.toString()},${isNativeFlowCacheValid.toString()},${resolveNativeFlowPlacement.toString()},${readComposerModelSelection.toString()},${resolveComposerProviderId.toString()},${enqueuePageActionTitle.toString()},${JSON.stringify(PAGE_ACTION_SENTINEL)},${INJECTOR_VERSION})`;
 }
 
 export const UPDATE_GLOBAL = '__CODEX_CCSWITCH_USAGE__';

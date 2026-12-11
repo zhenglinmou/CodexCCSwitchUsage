@@ -78,8 +78,8 @@ test('official quota countdown updates locally only while its request popover is
       { label: '7天', remaining: 81, resetAt: new Date(Date.now() + 185_400_000).toISOString() },
     ], credits: 0 } },
   };
-  const render = new Function('state', 'formatNumber', 'updateElementAttribute', 'setTimeout', 'clearTimeout', `${renderer}\nreturn renderRequestQuota;`)(
-    state, String, updateElementAttribute,
+  const render = new Function('state', 'formatNumber', 'updateElementAttribute', 'popoverBalance', 'setTimeout', 'clearTimeout', `${renderer}\nreturn renderRequestQuota;`)(
+    state, String, updateElementAttribute, () => state.payload,
     (callback, delay) => { tick = callback; schedules += 1; assert.equal(delay, 60_000); return schedules; },
     timer => timers.push(timer),
   );
@@ -567,7 +567,6 @@ test('injector coordinates theme, navigation, visibility and activation recovery
   assert.match(source, /window\.addEventListener\('popstate'/);
   assert.match(source, /window\.navigation\?\.addEventListener\?\.\('navigatesuccess'/);
   assert.match(source, /document\.addEventListener\('visibilitychange'/);
-  assert.doesNotMatch(source, /document\.addEventListener\('click'/);
   assert.match(source, /new ResizeObserver\(entries =>/);
   assert.match(source, /setInterval\(maintainComposer, COMPOSER_HEALTH_CHECK_MS\)/);
   assert.match(source, /clearInterval\(existing\.composerHealthTimer\)/);
@@ -627,17 +626,17 @@ test('an attribute-only chat handoff mounts and lays out usage in the observer c
   const mount = (force, deferLayout) => { calls.push(['mount', force, deferLayout]); return true; };
   const attribute = 'data-app-shell-active-page';
   const onMutation = new Function(
-    'state', 'MutationObserver', 'ACTIVE_PAGE_ATTRIBUTE', 'classifyComposerMutations', 'mount', 'cancelAnimationFrame', 'renderLayout',
+    'state', 'MutationObserver', 'ACTIVE_PAGE_ATTRIBUTE', 'classifyComposerMutations', 'mount', 'cancelAnimationFrame', 'renderLayout', 'scheduleSelectionProbe',
     `${recovery}\n${observer}\nreturn state.observer.callback;`,
   )(
     state, class { constructor(callback) { this.callback = callback; } }, attribute,
     () => { throw new Error('The active-page handoff should take precedence over child mutations'); },
-    mount, frame => calls.push(['cancel', frame]), () => calls.push(['layout']),
+    mount, frame => calls.push(['cancel', frame]), () => calls.push(['layout']), () => calls.push(['probe']),
   );
 
   assert.match(script, /attributeFilter: \[ACTIVE_PAGE_ATTRIBUTE\]/);
   onMutation([{ type: 'childList' }, { type: 'attributes', attributeName: attribute }]);
-  assert.deepEqual(calls, [['mount', true, false], ['cancel', 10], ['cancel', 11], ['layout']]);
+  assert.deepEqual(calls, [['mount', true, false], ['cancel', 10], ['cancel', 11], ['layout'], ['probe']]);
 });
 
 test('a collapsed observed composer enters immediate recovery', () => {
@@ -810,10 +809,15 @@ test('injector scans footers only once during a forced mount', () => {
   assert.equal(occurrences.length, 2, 'one function declaration plus one call is expected');
 });
 
-test('steady pages install no global click recovery handler', () => {
+test('menu clicks probe only the selected model without forcing composer recovery', () => {
   const script = buildInjectorScript();
+  const listener = sourceSection(script, "document.addEventListener('click'", "document.addEventListener('keydown'");
+  const probe = sourceSection(script, 'function scheduleSelectionProbe()', 'function composerBalance(');
 
-  assert.doesNotMatch(script, /document\.addEventListener\('click'/);
+  assert.match(listener, /closest\?\.\('\[role="menuitem"\]/);
+  assert.match(listener, /scheduleSelectionProbe\(\)/);
+  assert.match(probe, /performance\.now\(\) < deadline/);
+  assert.doesNotMatch(listener + probe, /recoverComposerNow|scheduleComposerSync|scheduleLayout/);
 });
 
 test('balance tooltip only targets usage text', () => {
@@ -1022,8 +1026,8 @@ test('request-only payload updates skip balance DOM reconstruction and layout wo
 
   assert.match(script, /balancePayloadSignature/);
   assert.match(script, /__codexUsageContentSignature === view\.contentSignature/);
-  assert.match(update, /const balanceChanged = balancePayloadSignature\(state\.payload\) !== balancePayloadSignature\(payload\)/);
-  assert.match(update, /render\(null, balanceChanged\)/);
+  assert.match(script, /balanceChanged = renderInstance\(instance\) \|\| balanceChanged/);
+  assert.match(update, /const balanceChanged = render\(null, false\)/);
   assert.match(update, /if \(state\.popoverOpen && !balanceChanged\) positionPopover\(\)/);
 });
 

@@ -772,6 +772,16 @@ export class HubService {
     };
   }
 
+  getFooterBalance(providerId) {
+    const provider = this.providers.get(providerId);
+    const item = this.items.get(providerId);
+    if (!provider || !item) return null;
+    return {
+      payload: hubItemToUsagePayload(provider, item),
+      lastAttemptAt: item.lastAttemptAt || item.lastSuccessAt,
+    };
+  }
+
   findProvider(selector) {
     const key = String(selector || '').trim().toLowerCase();
     if (!key) return null;

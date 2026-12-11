@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { resolveComposerProviderId } from './host-scheduling.mjs';
 import { getCodexHomeDir, getDefaultDatabasePath, getHomeDir } from './platform.mjs';
 
 const MAX_CODEX_PROVIDERS = 512;
@@ -357,14 +358,9 @@ export class ProviderRepository {
   getForModel(model) {
     const aggregation = this.getAggregation();
     if (!aggregation) return this.getCurrent();
-    const value = typeof model === 'string' ? model : '';
-    if (!value || value.length > 256 || /[\u0000-\u0020\u007f]/.test(value)) return null;
-    // Unprefixed models use the proxy's ordinary default route. Unknown explicit
-    // aggregation routes must never borrow that route's balance or credentials.
-    if (!value.startsWith('ccs-')) return this.getCurrent();
-    const match = /^ccs-([a-z0-9][a-z0-9_-]{0,79})\/[^/]+$/.exec(value);
-    const id = match && aggregation.routes.get(match[1]);
-    return id ? this.getById(id) : null;
+    // Null represents the default route. An empty result is an unresolved model.
+    const id = resolveComposerProviderId(model, aggregation.routes, null);
+    return id === null ? this.getCurrent() : id ? this.getById(id) : null;
   }
 
   getById(id) {
